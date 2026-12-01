@@ -1,7 +1,7 @@
 version: '1.0'
 directory: /home/caug/incognidium
 created_at: '2026-08-21T08:20:03.109114'
-updated_at: '2026-11-22T19:45:37.688040+00:00'
+updated_at: '2026-11-29T22:41:52.451449'
 memories:
 - id: 6af70bf5a8604067824286d533d512d5
   message_id: null
@@ -5674,6 +5674,46 @@ memories:
   created_at: '2026-11-22T19:45:37.473789+00:00'
   source_type: ''
   source_id: ''
+- id: 132c8fd6702d7f81faf27edb9a82f381
+  npc: renderer
+  team: incognidium
+  directory_path: /home/caug/incognidium
+  timestamp: '2026-11-29T22:41:46.580004'
+  initial_memory: README example renders are regenerated via scripts/render_readme_examples.py
+    from sites.txt. Output is archived by date under assets/examples/YYYY-MM-DD/,
+    successful renders update the stable README paths, and a version-stamped manifest
+    is written to assets/examples/manifest.json.
+  final_memory: README example renders are regenerated via scripts/render_readme_examples.py
+    from sites.txt. Output is archived by date under assets/examples/YYYY-MM-DD/,
+    successful renders update the stable README paths, and a version-stamped manifest
+    is written to assets/examples/manifest.json.
+  status: human-approved
+- id: c41570e8e591bac9b846c06ca03dd590
+  npc: renderer
+  team: incognidium
+  directory_path: /home/caug/incognidium
+  timestamp: '2026-11-29T22:41:48.895447'
+  initial_memory: sites.txt is the single source of truth for example sites. Lines
+    are 'name|url|category'; the name is mapped to both assets/examples/{site}/{page}.png
+    and the dated archive directory by the render helper.
+  final_memory: sites.txt is the single source of truth for example sites. Lines are
+    'name|url|category'; the name is mapped to both assets/examples/{site}/{page}.png
+    and the dated archive directory by the render helper.
+  status: human-approved
+- id: a53fac669082a5dfb73db052bf57b67f
+  npc: renderer
+  team: incognidium
+  directory_path: /home/caug/incognidium
+  timestamp: '2026-11-29T22:41:52.451429'
+  initial_memory: Generated PNG renders and manifest.json under assets/examples are
+    gitignored so only the source scripts (render_readme_examples.py, sites.txt) and
+    README.md are tracked; the actual screenshots are produced on demand for each
+    release/version.
+  final_memory: Generated PNG renders and manifest.json under assets/examples are
+    gitignored so only the source scripts (render_readme_examples.py, sites.txt) and
+    README.md are tracked; the actual screenshots are produced on demand for each
+    release/version.
+  status: human-approved
 knowledge: []
 last_extracted_at: null
 last_evolved_at: null

@@ -1,0 +1,59 @@
+# Sites listed in README Example Renders section
+# Format: name|url|category
+# name maps to assets/examples/{site_dir}/{page}.png:
+#   default -> assets/examples/default.png
+#   wikipedia_einstein -> assets/examples/wikipedia/einstein.png
+#   japantimes -> assets/examples/japantimes/main.png
+
+default|about:blank|default
+wikipedia_main|https://en.wikipedia.org/wiki/Main_Page|wikipedia
+wikipedia_einstein|https://en.wikipedia.org/wiki/Albert_Einstein|wikipedia
+wikipedia_rust|https://en.wikipedia.org/wiki/Rust_(programming_language)|wikipedia
+wikipedia_photosynthesis|https://en.wikipedia.org/wiki/Photosynthesis|wikipedia
+wikipedia_bell_theorem|https://en.wikipedia.org/wiki/Bell%27s_theorem|wikipedia
+wikipedia_list_of_countries|https://en.wikipedia.org/wiki/List_of_countries_by_population|wikipedia
+wikipedia_gramsci|https://en.wikipedia.org/wiki/Antonio_Gramsci|wikipedia
+wikipedia_nixon|https://en.wikipedia.org/wiki/Richard_Nixon|wikipedia
+wikipedia_mao|https://en.wikipedia.org/wiki/Mao_Zedong|wikipedia
+wikipedia_bolivar|https://en.wikipedia.org/wiki/Sim%C3%B3n_Bol%C3%ADvar|wikipedia
+wikipedia_ohiggins|https://en.wikipedia.org/wiki/Bernardo_O%27Higgins|wikipedia
+wikipedia_mandela|https://en.wikipedia.org/wiki/Nelson_Mandela|wikipedia
+wikipedia_che_guevara|https://en.wikipedia.org/wiki/Che_Guevara|wikipedia
+wikipedia_rosa_luxemburg|https://en.wikipedia.org/wiki/Rosa_Luxemburg|wikipedia
+wikipedia_fanon|https://en.wikipedia.org/wiki/Frantz_Fanon|wikipedia
+wikipedia_louverture|https://en.wikipedia.org/wiki/Toussaint_Louverture|wikipedia
+wikipedia_castro|https://en.wikipedia.org/wiki/Fidel_Castro|wikipedia
+hackernews_main|https://news.ycombinator.com|hackernews
+hackernews_newest|https://news.ycombinator.com/newest|hackernews
+hackernews_show|https://news.ycombinator.com/show|hackernews
+hackernews_ask|https://news.ycombinator.com/ask|hackernews
+sibiji|https://sibiji.com|sibiji
+npr_main|https://www.npr.org|npr
+npr_news|https://www.npr.org/sections/news/|npr
+npr_politics|https://www.npr.org/sections/politics/|npr
+npr_culture|https://www.npr.org/sections/culture/|npr
+apnews_main|https://apnews.com|apnews
+apnews_world|https://apnews.com/hub/world-news|apnews
+apnews_politics|https://apnews.com/hub/politics|apnews
+apnews_business|https://apnews.com/hub/business|apnews
+japantimes|https://www.japantimes.co.jp|japantimes
+cnn_lite_main|https://lite.cnn.com|cnn_lite
+mdn_js_array|https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array|mdn
+mdn_css_flex|https://developer.mozilla.org/en-US/docs/Web/CSS/flex|mdn
+rust_docs_main|https://doc.rust-lang.org|rust_docs
+rust_docs_std|https://doc.rust-lang.org/std/|rust_docs
+arxiv_main|https://arxiv.org|arxiv
+arxiv_cs|https://arxiv.org/list/cs.AI/recent|arxiv
+github_docs|https://docs.github.com|github_docs
+wiktionary|https://en.wiktionary.org/wiki/Wiktionary:Main_Page|wiktionary
+aljazeera_main|https://www.aljazeera.com|aljazeera
+aljazeera_news|https://www.aljazeera.com/news/|aljazeera
+aljazeera_features|https://www.aljazeera.com/features/|aljazeera
+aljazeera_opinion|https://www.aljazeera.com/opinion/|aljazeera
+dw_main|https://www.dw.com|dw
+dw_world|https://www.dw.com/en/world/s-1429|dw
+archive_org|https://archive.org|archive_org
+stackoverflow_main|https://stackoverflow.com|stackoverflow
+stackoverflow_questions|https://stackoverflow.com/questions|stackoverflow
+python_docs_main|https://docs.python.org/3/|python_docs
+python_docs_tutorial|https://docs.python.org/3/tutorial/|python_docs

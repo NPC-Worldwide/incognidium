@@ -25,7 +25,6 @@ __pycache__/
 .env
 
 # --- generated dump/comparison artifacts (never commit) ---
-*.txt
 *.jpg
 *.jpeg
 tests/*.txt
@@ -45,3 +44,7 @@ upload/
 
 # Local npcsh tooling artifact
 .NPCSH_PREFERRED_TEAM_NAME
+# --- generated example renders and manifests (kept locally; only source scripts tracked) ---
+assets/examples/**/*.png
+assets/examples/manifest.json
+assets/examples/20*/
