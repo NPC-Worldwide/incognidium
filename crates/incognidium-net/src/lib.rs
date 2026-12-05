@@ -817,7 +817,7 @@ pub fn fetch_html_partial(url_str: &str, referer: Option<&str>) -> Result<FetchR
     }
 }
 
-/// Best-effort registrable domain (e.g. `www.reddit.com` -> `reddit`).
+/// Best-effort registrable domain (e.g. `www.example.com` -> `example`).
 ///
 /// Takes the last two dot-separated labels and strips the public suffix,
 /// returning the remaining label. Used to build vendor MIME types like
@@ -1020,44 +1020,27 @@ fn apply_challenge_headers(req: &mut FetchRequest) {
     }
 }
 
-/// Heuristic: does this response look like a generic JS-challenge
-/// interstitial rather than real content?
+/// Heuristic: does this response look like a JS-challenge interstitial
+/// rather than real content?
+///
+/// The check is intentionally provider-agnostic. We look for the common
+/// structure of an anti-bot interstitial: a small HTML page with a form
+/// containing hidden inputs and a script that submits it automatically.
 pub fn looks_like_js_challenge(resp: &FetchResponse) -> bool {
     let body_lower = resp.body.to_ascii_lowercase();
-    let known_marker = body_lower.contains("_cf_chl_opt")
-        || body_lower.contains("cf-browser-verification")
-        || body_lower.contains("<title>just a moment")
-        || body_lower.contains("cf-challenge-running")
-        || body_lower.contains("turnstile")
-        || body_lower.contains("challenge.js")
-        || body_lower.contains("managed_challenge");
-    if known_marker {
-        return true;
-    }
-    // Some challenge pages return 403/503 with a challenge marker header.
-    let is_challenge_header = resp.headers.contains_key("cf-mitigated")
-        || resp.headers.contains_key("cf-ray")
-        || resp.headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("server") && v.to_ascii_lowercase().contains("cloudflare")
-        });
-    let is_challenge_status = resp.status == 403 || resp.status == 503;
-    if is_challenge_header && is_challenge_status {
-        return true;
-    }
-
-    // Generic anti-bot interstitial: a very small HTML page that contains a
-    // form with a hidden "solution" field and a script that auto-submits it.
-    // This pattern is used by several JS-challenge/challenge pages (not only
-    // Cloudflare) and is not tied to any specific site text.
-    let body_lower = resp.body.to_ascii_lowercase();
-    let has_interstitial_form = body_lower.contains("<form")
+    let has_hidden_form = body_lower.contains("<form")
         && body_lower.contains("<input")
-        && body_lower.contains("name=\"solution\"")
-        && body_lower.contains("</script>");
-    if has_interstitial_form && resp.body.len() < 50_000 {
-        return true;
+        && body_lower.contains("type=\"hidden\"");
+    if has_hidden_form && resp.body.len() < 80_000 {
+        // A hidden form plus an auto-submit script is the classic interstitial
+        // shape. A small 403/503 response with a hidden form is also likely an
+        // access challenge rather than real content.
+        let has_script = body_lower.contains("</script>");
+        let challenge_status = resp.status == 403 || resp.status == 503;
+        if has_script || challenge_status {
+            return true;
+        }
     }
-
     false
 }
 
@@ -1076,8 +1059,6 @@ fn looks_like_block_page(resp: &FetchResponse) -> bool {
     let text_marker = normalized.contains("you've been blocked")
         || normalized.contains("you have been blocked")
         || normalized.contains("blocked by network security")
-        || normalized.contains("whoa there, pardner")
-        || normalized.contains("access denied, you")
         || normalized.contains("request blocked")
         || normalized.contains("unsupported browser");
 
@@ -1255,10 +1236,10 @@ mod tests {
         use super::*;
 
         #[test]
-        fn detects_cloudflare_interstitial() {
+        fn detects_interstitial_form_with_script() {
             let resp = FetchResponse {
                 url: "https://example.com".into(),
-                body: r#"<html><head><script>window._cf_chl_opt={};</script></head><body><form action="/" method="POST"><input type="hidden" name="solution" value="foo"/></form><script>document.forms[0].submit();</script></body></html>"#.into(),
+                body: r#"<html><body><form action="/" method="POST"><input type="hidden" name="token" value="foo"/></form><script>document.forms[0].submit();</script></body></html>"#.into(),
                 content_type: "text/html".into(),
                 status: 403,
                 headers: HashMap::new(),
@@ -1279,16 +1260,15 @@ mod tests {
         }
 
         #[test]
-        fn detects_403_with_cf_mitigated_header_and_form() {
-            let mut headers = HashMap::new();
-            headers.insert("cf-mitigated".to_string(), "challenge".to_string());
+        fn detects_small_interstitial_form_without_script() {
             let resp = FetchResponse {
                 url: "https://example.com/protected".into(),
-                body: r#"<html><body><form method="POST"><input name="solution" type="hidden" value="x"/></form></body></html>"#.into(),
+                body: r#"<html><body><form method="POST"><input type="hidden" name="token" value="x"/></form></body></html>"#.into(),
                 content_type: "text/html".into(),
                 status: 403,
-                headers,
+                headers: HashMap::new(),
             };
+            // A small 403 response with a hidden form is treated as an interstitial.
             assert!(looks_like_js_challenge(&resp));
         }
     }

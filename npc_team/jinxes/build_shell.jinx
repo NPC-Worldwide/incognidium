@@ -1,0 +1,32 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: build_shell
+description: |
+  Build the incognidium browser shell binary and report success or failure.
+inputs: []
+steps:
+  - name: build
+    engine: python
+    code: |
+        import os, subprocess
+
+        repo = os.getcwd()
+        cargo = os.path.expanduser("~/.cargo/bin/cargo")
+
+        result = subprocess.run(
+            [cargo, "build", "--bin", "incognidium"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+
+        if result.returncode == 0:
+            output = "incognidium shell build OK"
+        else:
+            lines = result.stderr.strip().split("\n") if result.stderr else []
+            output = "incognidium shell build FAILED (exit " + str(result.returncode) + ")\n"
+            output += "\n".join(lines[-50:])
+
+        print(output)

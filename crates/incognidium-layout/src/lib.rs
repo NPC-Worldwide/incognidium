@@ -2267,16 +2267,25 @@ fn build_layout_tree(
         NodeData::Comment(_) => (BoxType::None, None, None, None, None, false, false),
         _ => (BoxType::Block, None, None, None, None, false, false),
     };
-    // Collect link_href from ancestor <a> elements
-    let link_href = if let NodeData::Element(el) = &node.data {
-        if el.tag_name == "a" {
-            el.get_attr("href").map(|s| s.to_string())
-        } else {
-            None
+    // Collect link_href from ancestor <a> elements so that inline children of
+    // a link (e.g. spans inside a history-link) inherit the href and remain
+    // clickable.
+    fn find_ancestor_link_href(doc: &Document, mut node_id: NodeId) -> Option<String> {
+        loop {
+            let node = doc.node(node_id);
+            if let NodeData::Element(el) = &node.data {
+                if el.tag_name == "a" {
+                    return el.get_attr("href").map(|s| s.to_string());
+                }
+            }
+            if let Some(parent_id) = node.parent {
+                node_id = parent_id;
+            } else {
+                return None;
+            }
         }
-    } else {
-        None
-    };
+    }
+    let link_href = find_ancestor_link_href(doc, node_id);
 
     let mut children: Vec<LayoutBox> = Vec::new();
     // Textarea content is extracted as text, don't process children separately.
@@ -15877,67 +15886,56 @@ pub fn measure_text_width(
 }
 
 static LAYOUT_FONTS: std::sync::OnceLock<Option<LayoutFonts>> = std::sync::OnceLock::new();
-static NAMED_LAYOUT_FONTS: std::sync::OnceLock<HashMap<String, LayoutFonts>> =
-    std::sync::OnceLock::new();
+static NAMED_LAYOUT_FONTS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, &'static LayoutFonts>>,
+> = std::sync::OnceLock::new();
 
-/// Load named system font families (e.g. Helvetica, Arial) so that
-/// `font-family` stacks requesting web-safe names use the closest installed
-/// face instead of being reduced to the generic sans-serif fallback.
-fn load_named_layout_fonts() -> HashMap<String, LayoutFonts> {
-    let mut map = HashMap::new();
-    for name in [
-        "Helvetica",
-        "Arial",
-        "Verdana",
-        "Geneva",
-        "Tahoma",
-        "Trebuchet MS",
-        "Times New Roman",
-        "Georgia",
-        "Courier New",
-        "Courier",
-        "Impact",
-        "Roboto",
-    ] {
-        let Some(paths) = incognidium_style::system_font_paths(name) else {
-            continue;
-        };
-        let regular_data = match std::fs::read(&paths.regular) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let regular =
-            match fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
-            {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-        let load_variant = |path: &str| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|d| fontdue::Font::from_bytes(d, fontdue::FontSettings::default()).ok())
-                .unwrap_or_else(|| {
-                    fontdue::Font::from_bytes(
-                        regular_data.clone(),
-                        fontdue::FontSettings::default(),
-                    )
-                    .expect("regular face already parsed")
-                })
-        };
-        let bold = load_variant(&paths.bold);
-        let italic = load_variant(&paths.italic);
-        let bold_italic = load_variant(&paths.bold_italic);
-        map.insert(
-            name.to_lowercase(),
-            LayoutFonts {
-                regular,
-                bold,
-                italic,
-                bold_italic,
-            },
-        );
+/// Load a single named system font family on first use. Named fonts are only
+/// needed when an element's `font-family` stack explicitly lists that name,
+/// so loading all of them eagerly on every text measurement is wasteful and
+/// caused the first layout to spend several seconds parsing unused faces.
+fn get_named_layout_font(name: &str) -> Option<&'static LayoutFonts> {
+    let normalized = name.to_lowercase();
+    let map = NAMED_LAYOUT_FONTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        if let Ok(m) = map.lock() {
+            if let Some(fonts) = m.get(&normalized) {
+                return Some(fonts);
+            }
+        }
     }
-    map
+    let Some(paths) = incognidium_style::system_font_paths(name) else {
+        return None;
+    };
+    let regular_data = match std::fs::read(&paths.regular) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let regular =
+        match fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+    let load_variant = |path: &str| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| fontdue::Font::from_bytes(d, fontdue::FontSettings::default()).ok())
+            .unwrap_or_else(|| {
+                fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
+                    .expect("regular face already parsed")
+            })
+    };
+    let fonts = Box::new(LayoutFonts {
+        regular,
+        bold: load_variant(&paths.bold),
+        italic: load_variant(&paths.italic),
+        bold_italic: load_variant(&paths.bold_italic),
+    });
+    let leaked: &'static LayoutFonts = Box::leak(fonts);
+    if let Ok(mut m) = map.lock() {
+        m.insert(normalized, leaked);
+    }
+    Some(leaked)
 }
 
 struct FontFaceSet {
@@ -16371,13 +16369,16 @@ fn get_layout_font_for_char(
     italic: bool,
     family: incognidium_style::FontFamily,
 ) -> Option<&'static fontdue::Font> {
+    let trace = std::env::var("INCOGNIDIUM_TRACE").is_ok();
     // Walk the declared font-family stack and use the first named face that
     // actually contains this character. This matches browser fallback behavior
     // for stacks like `Roboto, sans-serif` where the first face may lack a
-    // symbol such as U+2261 but the generic system font covers it.
-    let named = NAMED_LAYOUT_FONTS.get_or_init(load_named_layout_fonts);
+    // symbol such as U+2261 but the generic system font covers it.  Each named
+    // family is loaded lazily the first time it appears in a stack, so a page
+    // that only uses generic families does not pay for every installed alias.
+    let t_named = std::time::Instant::now();
     for name in style.system_font_families.iter() {
-        if let Some(fonts) = named.get(&name.to_lowercase()) {
+        if let Some(fonts) = get_named_layout_font(name) {
             let font = match (bold, italic) {
                 (true, true) => &fonts.bold_italic,
                 (true, false) => &fonts.bold,
@@ -16385,15 +16386,48 @@ fn get_layout_font_for_char(
                 (false, false) => &fonts.regular,
             };
             if font.has_glyph(ch) {
+                if trace {
+                    eprintln!(
+                        "[trace-font] named layout font resolved: {:.3}s",
+                        t_named.elapsed().as_secs_f64()
+                    );
+                }
                 return Some(font);
             }
         }
     }
+    if trace {
+        eprintln!(
+            "[trace-font] named layout fonts: {:.3}s",
+            t_named.elapsed().as_secs_f64()
+        );
+    }
 
     // After the named stack, try the resolved generic family font.
+    let t_layout = std::time::Instant::now();
     let fonts = LAYOUT_FONTS.get_or_init(load_layout_fonts).as_ref()?;
+    if trace {
+        eprintln!(
+            "[trace-font] layout fonts: {:.3}s",
+            t_layout.elapsed().as_secs_f64()
+        );
+    }
+    let t_serif = std::time::Instant::now();
     let serif = serif_fonts();
+    if trace {
+        eprintln!(
+            "[trace-font] serif fonts: {:.3}s",
+            t_serif.elapsed().as_secs_f64()
+        );
+    }
+    let t_mono = std::time::Instant::now();
     let mono = mono_fonts();
+    if trace {
+        eprintln!(
+            "[trace-font] mono fonts: {:.3}s",
+            t_mono.elapsed().as_secs_f64()
+        );
+    }
     let sans_primary = match (bold, italic) {
         (true, true) => &fonts.bold_italic,
         (true, false) => &fonts.bold,

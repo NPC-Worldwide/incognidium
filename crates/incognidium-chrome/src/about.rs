@@ -1,4 +1,5 @@
-use crate::persistence::{Bookmark, HistoryEntry, Settings, UserData};
+use crate::persistence::{Bookmark, HistoryEntry, Settings, StartupBehavior, UserData};
+use crate::theme::{Theme, ThemeName};
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -7,46 +8,252 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn theme_option(selected: ThemeName, value: ThemeName, label: &str) -> String {
+    let sel = if selected == value { " selected" } else { "" };
+    format!(
+        r#"<option value="{}"{}>{}</option>"#,
+        value_label(&value),
+        sel,
+        label
+    )
+}
+
+fn startup_option(selected: StartupBehavior, value: StartupBehavior, label: &str) -> String {
+    let sel = if selected == value { " selected" } else { "" };
+    let val = match value {
+        StartupBehavior::NewTabPage => "new-tab-page",
+        StartupBehavior::Homepage => "homepage",
+        StartupBehavior::RestoreSession => "restore-session",
+    };
+    format!(r#"<option value="{}"{}>{}</option>"#, val, sel, label)
+}
+
+fn value_label(name: &ThemeName) -> &'static str {
+    match name {
+        ThemeName::Light => "light",
+        ThemeName::Dark => "dark",
+        ThemeName::System => "system",
+    }
+}
+
+fn option_yes_no(value: bool, name: &str) -> String {
+    let yes_sel = if value { " selected" } else { "" };
+    let no_sel = if value { "" } else { " selected" };
+    format!(
+        r#"<option value="true"{}>Yes</option><option value="false"{}>No</option>"#,
+        yes_sel, no_sel
+    )
+    .replace("NAME", name)
+}
+
+fn format_history_timestamp(now_secs: u64, visited_at: u64) -> String {
+    let diff = now_secs.saturating_sub(visited_at);
+    if diff < 60 {
+        return "Just now".to_string();
+    }
+    let now_days = (now_secs / 86400) as i64;
+    let then_days = (visited_at / 86400) as i64;
+    let rem = visited_at % 86400;
+    let hh = (rem / 3600) as u32;
+    let mm = ((rem % 3600) / 60) as u32;
+    if now_days == then_days {
+        return format!("Today {:02}:{:02}", hh, mm);
+    }
+    if now_days == then_days + 1 {
+        return format!("Yesterday {:02}:{:02}", hh, mm);
+    }
+    let (year, month, day) = unix_days_to_ymd(then_days);
+    let now_year = unix_days_to_ymd(now_days).0;
+    let month_name = month_name(month);
+    if year == now_year {
+        format!("{} {}, {:02}:{:02}", month_name, day, hh, mm)
+    } else {
+        format!("{} {}, {}, {:02}:{:02}", month_name, day, year, hh, mm)
+    }
+}
+
+fn is_leap_year(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn month_days(year: i64) -> [i64; 12] {
+    [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+fn unix_days_to_ymd(mut days: i64) -> (i64, u32, u32) {
+    let mut year = 1970;
+    loop {
+        let dim = if is_leap_year(year) { 366 } else { 365 };
+        if days < dim {
+            break;
+        }
+        days -= dim;
+        year += 1;
+    }
+    let dim = month_days(year);
+    let mut month = 1;
+    for d in dim {
+        if days < d {
+            break;
+        }
+        days -= d;
+        month += 1;
+    }
+    (year, month, (days + 1) as u32)
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "???",
+    }
+}
+
 pub fn build_local_page(
     url: &str,
     user_data: &UserData,
     page_source: Option<&str>,
 ) -> Option<String> {
+    let theme = Theme::from_name(user_data.settings.theme)
+        .with_accent_color(user_data.settings.accent_color.as_deref());
     if url == "about:home" || url.starts_with("about:home?") {
         return Some(build_home_page(
             &user_data.settings,
             &user_data.bookmarks,
             &user_data.history,
+            &theme,
         ));
     }
     if url == "about:about" {
-        return Some(build_about_page());
+        return Some(build_about_page(&theme));
     }
     if url == "about:settings" || url.starts_with("about:settings?") {
-        return Some(build_settings_page(&user_data.settings));
+        let params: Vec<&str> = url
+            .splitn(2, '?')
+            .nth(1)
+            .map(|qs| qs.split('&').collect())
+            .unwrap_or_default();
+        let banner = if params.iter().any(|p| *p == "saved=1") {
+            Some("Settings saved.")
+        } else if params.iter().any(|p| *p == "reset=1") {
+            Some("Settings reset to defaults.")
+        } else {
+            None
+        };
+        return Some(build_settings_page(&user_data.settings, &theme, banner));
     }
-    if url == "about:bookmarks" {
-        return Some(build_bookmarks_page(&user_data.bookmarks));
+    if url == "about:bookmarks" || url.starts_with("about:bookmarks?") {
+        let params: Vec<&str> = url
+            .splitn(2, '?')
+            .nth(1)
+            .map(|qs| qs.split('&').collect())
+            .unwrap_or_default();
+        let edit_url = params.iter().find_map(|p| {
+            let mut it = p.splitn(2, '=');
+            if it.next() == Some("edit") {
+                it.next()
+                    .and_then(|v| urlencoding::decode(v).ok())
+                    .map(|s| s.into_owned())
+            } else {
+                None
+            }
+        });
+        let banner = if params.iter().any(|p| *p == "saved=1") {
+            Some("Bookmark updated.")
+        } else {
+            None
+        };
+        return Some(build_bookmarks_page(
+            &user_data.bookmarks,
+            &theme,
+            edit_url.as_deref(),
+            banner,
+        ));
     }
-    if url == "about:history" {
-        return Some(build_history_page(&user_data.history));
+    if url == "about:history" || url.starts_with("about:history?") {
+        return Some(build_history_page(&user_data.history, &theme));
     }
     if url == "about:source" {
         return Some(build_source_page(page_source.unwrap_or("")));
     }
     if url == "about:blank" {
-        return Some("<html><body></body></html>".to_string());
+        let theme_css = theme.css_variables();
+        return Some(format!(
+            r#"<!DOCTYPE html>
+<html><head><title>Blank Page</title>
+<style>
+{0}
+body {{ font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
+</style>
+</head><body></body></html>"#,
+            theme_css
+        ));
     }
+    if url == "about:shortcuts" {
+        return Some(build_shortcuts_page(&theme));
+    }
+    let _ = theme;
     None
+}
+
+fn hex_to_rgb_tuple(hex: &str) -> (u8, u8, u8) {
+    let hex = hex.trim_start_matches('#');
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (0, 0, 0)
+}
+
+fn rgb_vars_from_theme(theme: &Theme) -> String {
+    let (fg_r, fg_g, fg_b) = hex_to_rgb_tuple(&theme.page_fg);
+    let (bg_r, bg_g, bg_b) = hex_to_rgb_tuple(&theme.page_bg);
+    let (ac_r, ac_g, ac_b) = theme.accent;
+    format!(
+        r#":root {{ --fg-rgb: {},{},{}; --bg-rgb: {},{},{}; --accent-rgb: {},{},{}; }}
+"#,
+        fg_r, fg_g, fg_b, bg_r, bg_g, bg_b, ac_r, ac_g, ac_b
+    )
 }
 
 pub fn build_home_page(
     settings: &Settings,
     bookmarks: &[Bookmark],
     history: &[HistoryEntry],
+    theme: &Theme,
 ) -> String {
-    let _search = html_escape(&settings.search_engine_url);
-    let _home = html_escape(&settings.homepage);
+    let search_url = html_escape(&settings.search_engine_url);
+    let home_url = html_escape(&settings.homepage);
+    let theme_css = theme.css_variables();
     let mut bm_items = String::new();
     for bm in bookmarks.iter().rev().take(10) {
         bm_items.push_str(&format!(
@@ -64,23 +271,77 @@ pub fn build_home_page(
         ));
     }
 
+    let mut top_sites = Vec::new();
+    for h in history.iter() {
+        if let Some(pos) = top_sites.iter().position(|(_, u, _)| *u == h.url) {
+            top_sites[pos].0 += 1;
+        } else {
+            top_sites.push((1, h.url.as_str(), h.title.as_str()));
+        }
+    }
+    top_sites.sort_by(|a, b| b.0.cmp(&a.0));
+    let top_sites_html: String = top_sites
+        .iter()
+        .take(6)
+        .map(|(count, url, title)| {
+            let plural = if *count == 1 { "" } else { "s" };
+            format!(
+                r#"<a class="top-site" href="{}"><span class="top-site-title">{}</span><span class="top-site-count">{} visit{}</span></a>"#,
+                html_escape(url),
+                html_escape(title),
+                count,
+                plural
+            )
+        })
+        .collect();
+
+    let search_engine_escaped = search_url.replace('\\', "\\\\").replace('\'', "\\'");
+    let quick_actions = vec![
+        ("Bookmarks", "about:bookmarks"),
+        ("History", "about:history"),
+        ("Downloads", "about:downloads"),
+        ("Settings", "about:settings"),
+        ("Add Bookmark", "about:add-bookmark"),
+    ];
+    let quick_actions_html: String = quick_actions
+        .iter()
+        .map(|(label, href)| {
+            format!(
+                r#"<a class="quick-action" href="{}">{}</a>"#,
+                html_escape(href),
+                html_escape(label)
+            )
+        })
+        .collect();
     format!(
         r#"<!DOCTYPE html>
 <html>
 <head><title>New Tab - Incognidium</title>
 <style>
-body {{ font-family: system-ui, sans-serif; background: #f5f5f5; color: #222; margin: 0; }}
+{0}
+body {{ font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
 .container {{ max-width: 720px; margin: 80px auto; text-align: center; padding: 0 16px; }}
 h1 {{ font-weight: 400; }}
 .search-box {{ display: flex; justify-content: center; margin: 32px 0; }}
-input[type="search"] {{ width: 100%; max-width: 480px; padding: 12px 16px; font-size: 16px; border: 1px solid #ccc; border-radius: 24px; }}
-input[type="submit"] {{ margin-left: 8px; padding: 12px 20px; border: none; border-radius: 24px; background: #333; color: #fff; cursor: pointer; }}
+input[type="search"] {{ width: 100%; max-width: 480px; padding: 12px 16px; font-size: 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--container); color: var(--fg); }}
+input[type="submit"] {{ margin-left: 8px; padding: 12px 20px; border: none; border-radius: 24px; background: var(--accent); color: #fff; cursor: pointer; }}
 .columns {{ display: flex; gap: 32px; text-align: left; justify-content: center; flex-wrap: wrap; }}
 .column {{ min-width: 220px; }}
 ul {{ list-style: none; padding: 0; }}
 li {{ margin: 8px 0; }}
-a {{ color: #1155cc; text-decoration: none; }}
+a {{ color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
+a.history-link {{ display: block; }}
+a.history-link:hover .title {{ text-decoration: underline; }}
+.meta {{ color: var(--muted); font-size: 13px; margin-top: -16px; }}
+.top-sites {{ display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; margin: 24px 0 40px; }}
+.top-site {{ display: flex; flex-direction: column; align-items: center; justify-content: center; width: 96px; height: 72px; padding: 8px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; color: var(--fg); text-decoration: none; }}
+.top-site:hover {{ background: var(--border); text-decoration: none; }}
+.top-site-title {{ font-size: 14px; font-weight: 500; text-align: center; overflow: hidden; text-overflow: ellipsis; width: 100%; white-space: nowrap; }}
+.top-site-count {{ font-size: 11px; color: var(--muted); margin-top: 4px; }}
+.quick-actions {{ display: flex; gap: 12px; justify-content: center; margin: 24px 0 8px; flex-wrap: wrap; }}
+.quick-action {{ display: inline-flex; align-items: center; padding: 10px 16px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; color: var(--fg); text-decoration: none; font-size: 14px; font-weight: 500; }}
+.quick-action:hover {{ background: var(--border); text-decoration: none; }}
 </style>
 </head>
 <body>
@@ -90,19 +351,47 @@ a:hover {{ text-decoration: underline; }}
 <input type="search" name="q" placeholder="Search or enter address" autofocus />
 <input type="submit" value="Search" />
 </form>
+<p class="meta">Search: {1} · Home: {2}</p>
+<div class="quick-actions">
+{7}
+</div>
+<div class="top-sites">
+{5}
+</div>
 <div class="columns">
 <div class="column">
 <h2>Bookmarks</h2>
-<ul>{}</ul>
+<ul>{3}</ul>
 </div>
 <div class="column">
 <h2>History</h2>
-<ul>{}</ul>
+<ul>{4}</ul>
 </div>
 </div>
 </div>
+<script>
+(function(){{
+  var form = document.querySelector('.search-box');
+  var input = form && form.querySelector('input[type="search"]');
+  if (!form || !input) return;
+  form.addEventListener('submit', function(e) {{
+    var q = input.value.trim();
+    if (!q) return;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(q) || q.indexOf('.') !== -1 || q === 'localhost') {{
+      return;
+    }}
+    e.preventDefault();
+    var engine = '{6}';
+    var url = engine.indexOf('%s') !== -1 ? engine.replace('%s', encodeURIComponent(q)) : engine + '?q=' + encodeURIComponent(q);
+    window.location.href = url;
+  }});
+}})();
+</script>
 </body>
 </html>"#,
+        theme_css,
+        search_url,
+        home_url,
         if bm_items.is_empty() {
             "<li><em>No bookmarks yet.</em></li>".to_string()
         } else {
@@ -113,95 +402,260 @@ a:hover {{ text-decoration: underline; }}
         } else {
             hist_items
         },
+        top_sites_html,
+        search_engine_escaped,
+        quick_actions_html,
     )
 }
 
-pub fn build_about_page() -> String {
-    r#"<!DOCTYPE html>
-<html><head><title>About Incognidium</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;">
+pub fn build_about_page(theme: &Theme) -> String {
+    let theme_css = theme.css_variables();
+    format!(
+        r#"<!DOCTYPE html>
+<html><head><title>About Incognidium</title>
+<style>
+{theme_css}
+body {{ font-family:system-ui,sans-serif; max-width:720px; margin:40px auto; padding:0 16px; background: var(--bg); color: var(--fg); }}
+a {{ color: var(--link); }}
+</style>
+</head>
+<body>
 <h1>Incognidium</h1>
 <p>A lightweight web browser built from scratch in Rust.</p>
-<p><a href="https://github.com/npcww/incognidium">github.com/npcww/incognidium</a></p>
-</body></html>"#
-        .to_string()
+<p><a href="about:settings">Open Settings</a></p>
+</body></html>"#,
+        theme_css = theme_css,
+    )
 }
 
-pub fn build_settings_page(settings: &Settings) -> String {
+pub fn build_settings_page(settings: &Settings, theme: &Theme, banner: Option<&str>) -> String {
     let search = html_escape(&settings.search_engine_url);
+
     let home = html_escape(&settings.homepage);
+    let theme_css = theme.css_variables();
+    let light_opt = theme_option(settings.theme, ThemeName::Light, "Light");
+    let dark_opt = theme_option(settings.theme, ThemeName::Dark, "Dark");
+    let system_opt = theme_option(settings.theme, ThemeName::System, "System");
+    let new_tab_opt = startup_option(
+        settings.startup_behavior,
+        StartupBehavior::NewTabPage,
+        "New Tab Page",
+    );
+    let homepage_opt = startup_option(
+        settings.startup_behavior,
+        StartupBehavior::Homepage,
+        "Homepage",
+    );
+    let restore_opt = startup_option(
+        settings.startup_behavior,
+        StartupBehavior::RestoreSession,
+        "Restore Session",
+    );
+    let saved_banner = banner
+        .map(|msg| format!(r#"<p class="saved">{}</p>"#, html_escape(msg)))
+        .unwrap_or_default();
+    let hints_opt = option_yes_no(settings.show_toolbar_hints, "show_toolbar_hints");
+    let bookmarks_bar_opt = option_yes_no(settings.show_bookmarks_bar, "show_bookmarks_bar");
+    let downloads = html_escape(settings.downloads_dir.as_deref().unwrap_or(""));
+    let default_accent = format!(
+        "#{:02x}{:02x}{:02x}",
+        theme.accent.0, theme.accent.1, theme.accent.2
+    );
+    let accent_color = settings.accent_color.as_deref().unwrap_or(&default_accent);
+    let accent_color_escaped = html_escape(accent_color);
     format!(
         r#"<!DOCTYPE html>
 <html>
 <head><title>Settings - Incognidium</title>
 <style>
-body {{ font-size: 16px; color: #222; background: #f9f9f9; }}
-.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: #fff; border: 1px solid #ddd; border-radius: 8px; }}
-h1 {{ font-size: 28px; color: #1a1a2e; }}
+{theme_css}
+body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
+.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
+h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 .form-row {{ margin-bottom: 16px; }}
-label {{ display: block; font-weight: bold; margin-bottom: 6px; color: #333; }}
-input[type="text"] {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; border: 1px solid #ccc; border-radius: 4px; }}
-button {{ padding: 8px 16px; font-size: 14px; background: #2277ee; color: #fff; border: none; border-radius: 4px; cursor: pointer; }}
-.note {{ color: #666; font-size: 13px; margin-top: 8px; }}
+label {{ display: block; font-weight: bold; margin-bottom: 6px; color: var(--fg); }}
+input[type="text"], select {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: #fff; border: none; border-radius: 4px; cursor: pointer; }}
+.note {{ color: var(--muted); font-size: 13px; margin-top: 8px; }}
+.saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
 </style>
 </head>
 <body>
 <div class="container">
 <h1>Settings</h1>
+{saved_banner}
 <form method="GET" action="about:settings/set">
 <div class="form-row">
 <label for="search_engine_url">Search engine URL</label>
 <input type="text" id="search_engine_url" name="search_engine_url" value="{search}">
-<p class="note">Use %s as a placeholder for the query text.</p>
+<p class="note">Use %s as a placeholder for the query text. Example: https://example.com/search?q=%s</p>
 </div>
 <div class="form-row">
 <label for="homepage">Homepage</label>
 <input type="text" id="homepage" name="homepage" value="{home}">
 <p class="note">URL to load on startup. Use about:home for the built-in start page.</p>
 </div>
+<div class="form-row">
+<label for="theme">Theme</label>
+<select id="theme" name="theme">
+{light_opt}
+{dark_opt}
+{system_opt}
+</select>
+<p class="note">Choose the browser chrome and built-in page appearance.</p>
+</div>
+<div class="form-row">
+<label for="startup_behavior">Startup page</label>
+<select id="startup_behavior" name="startup_behavior">
+{new_tab_opt}
+{homepage_opt}
+{restore_opt}
+</select>
+<p class="note">Choose what page to show when the browser starts.</p>
+</div>
+<div class="form-row">
+<label for="downloads_dir">Downloads folder</label>
+<input type="text" id="downloads_dir" name="downloads_dir" value="{downloads}">
+<p class="note">Leave blank to use the default Downloads folder.</p>
+</div>
+<div class="form-row">
+<label for="show_toolbar_hints">Show toolbar hints</label>
+<select id="show_toolbar_hints" name="show_toolbar_hints">
+{hints_opt}
+</select>
+<p class="note">Show a short description in the status bar when hovering toolbar buttons.</p>
+</div>
+<div class="form-row">
+<label for="show_bookmarks_bar">Show bookmarks bar</label>
+<select id="show_bookmarks_bar" name="show_bookmarks_bar">
+{bookmarks_bar_opt}
+</select>
+<p class="note">Display the bookmarks bar below the toolbar for quick access.</p>
+</div>
+<div class="form-row">
+<label for="accent_color">Accent color</label>
+<input type="color" id="accent_color" name="accent_color" value="{accent_color}">
+<p class="note">Override the default theme accent color.</p>
+</div>
 <button type="submit">Save settings</button>
 </form>
 </div>
 </body>
-</html>"#
+</html>"#,
+        theme_css = theme_css,
+        light_opt = light_opt,
+        dark_opt = dark_opt,
+        system_opt = system_opt,
+        saved_banner = saved_banner,
+        hints_opt = hints_opt,
+        bookmarks_bar_opt = bookmarks_bar_opt,
+        downloads = downloads,
+        accent_color = accent_color_escaped,
+        new_tab_opt = new_tab_opt,
+        homepage_opt = homepage_opt,
+        restore_opt = restore_opt,
     )
 }
 
-pub fn build_bookmarks_page(bookmarks: &[Bookmark]) -> String {
+pub fn build_bookmarks_page(
+    bookmarks: &[Bookmark],
+    theme: &Theme,
+    edit_url: Option<&str>,
+    banner: Option<&str>,
+) -> String {
+    let theme_css = theme.css_variables();
+    let edit_url_str = edit_url.unwrap_or("");
     let rows: String = bookmarks
         .iter()
         .rev()
         .map(|b| {
             let title = html_escape(&b.title);
             let url = html_escape(&b.url);
+            let delete_url = format!("about:bookmarks?delete={}", urlencoding::encode(&b.url));
+            let edit_url_param = format!("about:bookmarks?edit={}", urlencoding::encode(&b.url));
+            if edit_url_str == b.url {
+                let escaped_old_url = html_escape(&b.url);
+                let escaped_title = html_escape(&b.title);
+                return format!(
+                    r#"<li class="bookmark editing">
+<form method="GET" action="about:bookmarks">
+<input type="hidden" name="save" value="1" />
+<input type="hidden" name="old_url" value="{escaped_old_url}" />
+<div class="form-row"><label for="edit-title">Title</label><input type="text" id="edit-title" name="new_title" value="{escaped_title}" autofocus /></div>
+<div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>
+<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>
+</form>
+</li>"#,
+                );
+            }
             format!(
-                r#"<li class="bookmark"><a href="{url}">{title}</a><span class="url">{url}</span></li>"#,
+                r#"<li class="bookmark"><a href="{url}">{title}</a><span class="url">{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>"#,
             )
         })
         .collect();
     let count = bookmarks.len();
+    let saved_banner = banner
+        .map(|msg| format!(r#"<p class="saved">{}</p>"#, html_escape(msg)))
+        .unwrap_or_default();
     format!(
         r#"<!DOCTYPE html>
 <html>
 <head><title>Bookmarks - Incognidium</title>
 <style>
-body {{ font-size: 16px; color: #222; background: #f9f9f9; }}
-.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: #fff; border: 1px solid #ddd; border-radius: 8px; }}
-h1 {{ font-size: 28px; color: #1a1a2e; }}
+{theme_css}
+body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
+.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
+h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
+.bookmark-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.bookmark-search::placeholder {{ color: var(--muted); }}
 ul {{ list-style: none; padding: 0; }}
-li.bookmark {{ margin-bottom: 14px; border-bottom: 1px solid #eee; padding-bottom: 10px; }}
-a {{ font-size: 16px; color: #2277ee; text-decoration: none; }}
+li.bookmark {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
+li.bookmark.editing {{ background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }}
+a {{ font-size: 16px; color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
-.url {{ display: block; font-size: 12px; color: #666; margin-top: 2px; }}
-.empty {{ color: #666; font-style: italic; }}
+a.history-link {{ display: block; }}
+a.history-link:hover .title {{ text-decoration: underline; }}
+.url {{ display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }}
+.edit, .delete {{ font-size: 12px; color: var(--muted); }}
+.clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
+.empty {{ color: var(--muted); font-style: italic; }}
+.bookmark-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
+.saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
+.form-row {{ margin-bottom: 10px; }}
+.form-row label {{ display: block; font-size: 12px; font-weight: bold; margin-bottom: 4px; color: var(--fg); }}
+.form-row input {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); }}
+.form-actions {{ display: flex; gap: 8px; margin-top: 12px; }}
+.btn {{ display: inline-block; padding: 6px 12px; font-size: 13px; border-radius: 4px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); cursor: pointer; }}
+.btn:hover {{ background: var(--border); }}
+.btn-primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
+.btn-primary:hover {{ filter: brightness(1.1); background: var(--accent); }}
 </style>
 </head>
 <body>
 <div class="container">
+<div class="bookmark-actions">
 <h1>Bookmarks ({count})</h1>
+<a class="clear-all" href="about:bookmarks?clear=1">Clear all bookmarks</a>
+</div>
+{saved_banner}
+<input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" />
 {list}
 </div>
-</body></html>"#,
+<script>
+(function(){{
+  var input = document.querySelector('.bookmark-search');
+  if (!input) return;
+  var list = document.querySelector('ul');
+  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.bookmark')) : [];
+  input.addEventListener('input', function() {{
+    var query = input.value.toLowerCase();
+    items.forEach(function(item) {{
+      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+    }});
+  }});
+}})();
+</script></body></html>"#,
+        theme_css = theme_css,
         count = count,
         list = if rows.is_empty() {
             r#"<p class="empty">No bookmarks yet. Open the menu and choose Add Bookmark.</p>"#
@@ -212,23 +666,22 @@ a:hover {{ text-decoration: underline; }}
     )
 }
 
-pub fn build_history_page(history: &[HistoryEntry]) -> String {
+pub fn build_history_page(history: &[HistoryEntry], theme: &Theme) -> String {
+    let theme_css = theme.css_variables();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let rows: String = history
         .iter()
         .rev()
-        .map(|e| {
+        .enumerate()
+        .map(|(idx, e)| {
             let url = html_escape(&e.url);
             let title = html_escape(&e.title);
-            let when = {
-                let secs = e.visited_at as i64;
-                let days = secs / 86400;
-                let rem = secs % 86400;
-                let hh = rem / 3600;
-                let mm = (rem % 3600) / 60;
-                format!("day {days} {hh:02}:{mm:02}")
-            };
+            let when = format_history_timestamp(now, e.visited_at);
             format!(
-                r#"<li class="history"><a href="{url}">{title}</a><span class="meta">{when} — {url}</span></li>"#,
+                r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,
             )
         })
         .collect();
@@ -238,23 +691,49 @@ pub fn build_history_page(history: &[HistoryEntry]) -> String {
 <html>
 <head><title>History - Incognidium</title>
 <style>
-body {{ font-size: 16px; color: #222; background: #f9f9f9; }}
-.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: #fff; border: 1px solid #ddd; border-radius: 8px; }}
-h1 {{ font-size: 28px; color: #1a1a2e; }}
+{theme_css}
+body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
+.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
+h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 ul {{ list-style: none; padding: 0; }}
-li.history {{ margin-bottom: 14px; border-bottom: 1px solid #eee; padding-bottom: 10px; }}
-a {{ font-size: 16px; color: #2277ee; text-decoration: none; }}
+li.history {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
+a {{ font-size: 16px; color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
-.meta {{ display: block; font-size: 12px; color: #666; margin-top: 2px; }}
-.empty {{ color: #666; font-style: italic; }}
+a.history-link {{ display: block; }}
+a.history-link:hover .title {{ text-decoration: underline; }}
+.meta {{ display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }}
+.empty {{ color: var(--muted); font-style: italic; }}
+.history-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.history-search::placeholder {{ color: var(--muted); }}
+.clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
+.delete {{ font-size: 12px; color: var(--muted); margin-left: 8px; }}
+.history-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
 </style>
 </head>
 <body>
 <div class="container">
+<div class="history-actions">
 <h1>History ({count})</h1>
+<a class="clear-all" href="about:history?clear=1">Clear all history</a>
+</div>
+<input class="history-search" type="search" placeholder="Filter history" aria-label="Filter history" autocomplete="off" />
 {list}
 </div>
-</body></html>"#,
+<script>
+(function(){{
+  var input = document.querySelector('.history-search');
+  if (!input) return;
+  var list = document.querySelector('ul');
+  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.history')) : [];
+  input.addEventListener('input', function() {{
+    var query = input.value.toLowerCase();
+    items.forEach(function(item) {{
+      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+    }});
+  }});
+}})();
+</script></body></html>"#,
+        theme_css = theme_css,
         count = count,
         list = if rows.is_empty() {
             r#"<p class="empty">No history yet. Start browsing to populate your history.</p>"#
@@ -276,5 +755,121 @@ body {{ font-size: 13px; color: #222; background: #fff; margin: 0; padding: 16px
 pre {{ white-space: pre-wrap; word-break: break-all; margin: 0; }}
 </style>
 </head><body><pre>{escaped}</pre></body></html>"#
+    )
+}
+
+pub fn build_shortcuts_page(theme: &Theme) -> String {
+    let theme_css = theme.css_variables();
+    let rgb_vars = rgb_vars_from_theme(theme);
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head><title>Keyboard Shortcuts - Incognidium</title>
+<style>
+{theme_css}{rgb_vars}
+body {{ font-family: system-ui, sans-serif; font-size: 16px; color: var(--fg); background: var(--bg); margin: 0; padding: 0; }}
+.container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
+h1 {{ font-size: 28px; font-weight: 500; margin-bottom: 8px; color: var(--fg); }}
+.intro {{ color: var(--muted); margin-bottom: 24px; }}
+table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
+th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }}
+th {{ font-weight: 600; background: var(--border); color: var(--fg); }}
+tr:nth-child(even) {{ background: rgba(var(--fg-rgb), 0.04); }}
+tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
+.shortcut {{ font-family: monospace; font-size: 14px; color: var(--accent); white-space: nowrap; }}
+.group-header td {{ font-weight: 600; color: var(--fg); background: rgba(var(--accent-rgb), 0.08); border-top: 1px solid var(--border); }}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>Keyboard Shortcuts</h1>
+<p class="intro">Common keyboard shortcuts for navigating and using the browser.</p>
+<table>
+<thead>
+<tr><th>Action</th><th>Shortcut</th></tr>
+</thead>
+<tbody>
+<tr class="group-header"><td colspan="2">Navigation</td></tr>
+<tr><td>New Tab</td><td class="shortcut">Ctrl+T</td></tr>
+<tr><td>New Window</td><td class="shortcut">Ctrl+N</td></tr>
+<tr><td>Open Location</td><td class="shortcut">Ctrl+L</td></tr>
+<tr><td>Close Window</td><td class="shortcut">Ctrl+W</td></tr>
+<tr><td>Back</td><td class="shortcut">Alt+Left</td></tr>
+<tr><td>Forward</td><td class="shortcut">Alt+Right</td></tr>
+<tr><td>Reload</td><td class="shortcut">Ctrl+R</td></tr>
+<tr><td>Stop</td><td class="shortcut">Esc</td></tr>
+<tr><td>Home</td><td class="shortcut">Alt+Home</td></tr>
+<tr class="group-header"><td colspan="2">View</td></tr>
+<tr><td>Zoom In</td><td class="shortcut">Ctrl++</td></tr>
+<tr><td>Zoom Out</td><td class="shortcut">Ctrl+-</td></tr>
+<tr><td>Reset Zoom</td><td class="shortcut">Ctrl+0</td></tr>
+<tr><td>Full Screen</td><td class="shortcut">F11</td></tr>
+<tr class="group-header"><td colspan="2">Edit</td></tr>
+<tr><td>Find</td><td class="shortcut">Ctrl+F</td></tr>
+<tr><td>Cut</td><td class="shortcut">Ctrl+X</td></tr>
+<tr><td>Copy</td><td class="shortcut">Ctrl+C</td></tr>
+<tr><td>Paste</td><td class="shortcut">Ctrl+V</td></tr>
+<tr><td>Select All</td><td class="shortcut">Ctrl+A</td></tr>
+<tr><td>Undo</td><td class="shortcut">Ctrl+Z</td></tr>
+<tr class="group-header"><td colspan="2">Tools</td></tr>
+<tr><td>Downloads</td><td class="shortcut">Ctrl+J</td></tr>
+<tr><td>Settings</td><td class="shortcut">Ctrl+,</td></tr>
+<tr><td>Developer Tools</td><td class="shortcut">F12</td></tr><tr><td>Toggle Theme</td><td class="shortcut">Ctrl+Shift+T</td></tr>
+<tr class="group-header"><td colspan="2">Bookmarks &amp; History</td></tr>
+<tr><td>Show All History</td><td class="shortcut">Ctrl+H</td></tr>
+<tr><td>Add Bookmark</td><td class="shortcut">Ctrl+D</td></tr>
+</tbody>
+</table>
+</div>
+</body>
+</html>"#,
+        theme_css = theme_css,
+    )
+}
+
+pub fn build_error_page(url: &str, message: &str, homepage: &str, theme: &Theme) -> String {
+    let url_escaped = html_escape(url);
+    let message_escaped = html_escape(message);
+    let home = if homepage.is_empty() {
+        "about:home".to_string()
+    } else {
+        html_escape(homepage)
+    };
+    let theme_css = theme.css_variables();
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head><title>Error - Incognidium</title>
+<style>
+{theme_css}
+body {{ font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
+.container {{ max-width: 640px; margin: 80px auto; padding: 0 16px; text-align: center; }}
+h1 {{ font-size: 48px; font-weight: 400; margin-bottom: 16px; color: var(--fg); }}
+.error-message {{ font-size: 18px; margin: 16px 0; color: var(--fg); }}
+.failed-url {{ font-size: 14px; color: var(--muted); margin-bottom: 32px; word-break: break-all; }}
+.actions {{ display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }}
+.btn {{ display: inline-block; padding: 10px 20px; font-size: 14px; border-radius: 6px; text-decoration: none; cursor: pointer; }}
+.btn-primary {{ background: var(--accent); color: #fff; border: 1px solid var(--accent); }}
+.btn-primary:hover {{ opacity: 0.9; }}
+.btn-secondary {{ background: var(--container); color: var(--fg); border: 1px solid var(--border); }}
+.btn-secondary:hover {{ background: var(--border); }}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>Unable to load page</h1>
+<p class="error-message">{message_escaped}</p>
+<p class="failed-url">{url_escaped}</p>
+<div class="actions">
+<a class="btn btn-primary" href="{url_escaped}">Retry</a>
+<a class="btn btn-secondary" href="{home}">Home</a>
+</div>
+</div>
+</body>
+</html>"#,
+        theme_css = theme_css,
+        message_escaped = message_escaped,
+        url_escaped = url_escaped,
+        home = home,
     )
 }

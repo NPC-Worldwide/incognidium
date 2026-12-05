@@ -1,13 +1,58 @@
+use crate::theme::ThemeName;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+
+/// How the browser should behave when it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartupBehavior {
+    NewTabPage,
+    Homepage,
+    RestoreSession,
+}
+
+impl Default for StartupBehavior {
+    fn default() -> Self {
+        StartupBehavior::NewTabPage
+    }
+}
 
 /// User-configurable browser settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub search_engine_url: String,
     pub homepage: String,
+    #[serde(default)]
+    pub theme: ThemeName,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<u32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<u32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_maximized: Option<bool>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_fullscreen: Option<bool>,
+    #[serde(default)]
+    pub show_toolbar_hints: bool,
+    #[serde(default)]
+    pub show_bookmarks_bar: bool,
+    #[serde(default)]
+    pub downloads_dir: Option<String>,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
 }
 
 impl Default for Settings {
@@ -15,6 +60,18 @@ impl Default for Settings {
         Self {
             search_engine_url: "https://duckduckgo.com/?q=%s".to_string(),
             homepage: "about:home".to_string(),
+            theme: ThemeName::default(),
+            accent_color: None,
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            is_maximized: None,
+            is_fullscreen: None,
+            show_toolbar_hints: true,
+            show_bookmarks_bar: false,
+            downloads_dir: None,
+            startup_behavior: StartupBehavior::default(),
         }
     }
 }
@@ -24,6 +81,7 @@ impl Default for Settings {
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
+    #[serde(default)]
     pub visited_at: u64,
 }
 
@@ -32,6 +90,7 @@ pub struct HistoryEntry {
 pub struct Bookmark {
     pub url: String,
     pub title: String,
+    #[serde(default)]
     pub created_at: u64,
 }
 
@@ -59,7 +118,13 @@ pub fn load_user_data() -> io::Result<UserData> {
         return Ok(UserData::default());
     }
     let text = fs::read_to_string(&path)?;
-    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    serde_json::from_str(&text).map_err(|e| {
+        eprintln!(
+            "[persistence] Failed to parse {}: {e}. Falling back to default user data.",
+            path.display()
+        );
+        io::Error::new(io::ErrorKind::InvalidData, e)
+    })
 }
 
 pub fn save_user_data(data: &UserData) -> io::Result<()> {

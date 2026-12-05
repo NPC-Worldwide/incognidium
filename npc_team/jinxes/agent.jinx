@@ -19,7 +19,7 @@ steps:
           team_jinxes = npc.team.jinxes_dict
 
       result = npc.check_llm_command(
-          {{ query }},
+          {{ query | tojson }},
           messages=context.get('messages', []),
           context=context,
           jinxes=team_jinxes,
