@@ -1,50 +1,5 @@
+*.swp
+*.swo
 /target
+**/*.rs.bk
 Cargo.lock
-*.swp
-*.swo
-*~
-.DS_Store
-test_archive/
-Screenshot from*
-target/
-tmp/
-*.png
-# --- accidentally committed build/backup artifacts ---
-*.bak
-*.pyc
-*.pyo
-__pycache__/
-*.swp
-*.swo
-*.orig
-*.rej
-*.tmp
-*.log
-
-# --- local environment overrides (never commit) ---
-.env
-
-# --- generated dump/comparison artifacts (never commit) ---
-*.jpg
-*.jpeg
-tests/*.txt
-tests/*.jpg
-tests/*.jpeg
-
-# Local code-signing scratch (never commit)
-.signing-tmp/
-*.p12
-*.p12.base64
-
-# macOS bundle assembled by the release workflow / local packaging
-Incognidium.app/
-
-# Build outputs staged for upload
-upload/
-
-# Local npcsh tooling artifact
-.NPCSH_PREFERRED_TEAM_NAME
-# --- generated example renders and manifests (kept locally; only source scripts tracked) ---
-assets/examples/**/*.png
-assets/examples/manifest.json
-assets/examples/20*/

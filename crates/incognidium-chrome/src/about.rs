@@ -138,7 +138,7 @@ pub fn build_local_page(
     user_data: &UserData,
     page_source: Option<&str>,
 ) -> Option<String> {
-    let theme = Theme::from_name(user_data.settings.theme)
+    let theme = Theme::from_name(user_data.settings.theme, Theme::system_preference_light())
         .with_accent_color(user_data.settings.accent_color.as_deref());
     if url == "about:home" || url.starts_with("about:home?") {
         return Some(build_home_page(
@@ -296,19 +296,40 @@ pub fn build_home_page(
         .collect();
 
     let search_engine_escaped = search_url.replace('\\', "\\\\").replace('\'', "\\'");
-    let quick_actions = vec![
-        ("Bookmarks", "about:bookmarks"),
-        ("History", "about:history"),
-        ("Downloads", "about:downloads"),
-        ("Settings", "about:settings"),
-        ("Add Bookmark", "about:add-bookmark"),
+    let quick_actions: Vec<(&str, &str, &str)> = vec![
+        (
+            "Bookmarks",
+            "about:bookmarks",
+            r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h10v12L8 10l-5 4V2z"/></svg>"#,
+        ),
+        (
+            "History",
+            "about:history",
+            r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1a6 6 0 1 0 0 12A6 6 0 0 0 8 2zm-.5 2h1v4.5l3 1.8-.5.8-3.5-2.1V4z"/></svg>"#,
+        ),
+        (
+            "Downloads",
+            "about:downloads",
+            r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v7.2l2.1-2.1.7.7-3.2 3.2-3.2-3.2.7-.7L7.5 9.2V2h1zM3 12h10v1H3v-1z"/></svg>"#,
+        ),
+        (
+            "Settings",
+            "about:settings",
+            r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 1a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm4.6-2.6l.7.4-.7 1.4.9.6 1.4-.7.4.7-1.4.7.2.9h1.4v.8h-1.4l-.2.9 1.4.7-.4.7-1.4-.7-.9.6.7 1.4-.7.4-.7-1.4-.9.6v1.4h-.8v-1.4l-.9-.6-.7 1.4-.7-.4.7-1.4-.9-.6-1.4.7-.4-.7 1.4-.7-.2-.9H1V8h1.4l.2-.9L1.2 6.4l.4-.7 1.4.7.9-.6-.7-1.4.7-.4.7 1.4.9-.6V2h.8v1.4l.9.6.7-1.4z"/></svg>"#,
+        ),
+        (
+            "Add Bookmark",
+            "about:add-bookmark",
+            r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 2h2v5h5v2H9v5H7V9H2V7h5V2z"/></svg>"#,
+        ),
     ];
     let quick_actions_html: String = quick_actions
         .iter()
-        .map(|(label, href)| {
+        .map(|(label, href, icon)| {
             format!(
-                r#"<a class="quick-action" href="{}">{}</a>"#,
+                r#"<a class="quick-action" href="{}">{}{}</a>"#,
                 html_escape(href),
+                icon,
                 html_escape(label)
             )
         })
@@ -342,6 +363,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 .quick-actions {{ display: flex; gap: 12px; justify-content: center; margin: 24px 0 8px; flex-wrap: wrap; }}
 .quick-action {{ display: inline-flex; align-items: center; padding: 10px 16px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; color: var(--fg); text-decoration: none; font-size: 14px; font-weight: 500; }}
 .quick-action:hover {{ background: var(--border); text-decoration: none; }}
+.quick-action svg {{ width: 16px; height: 16px; margin-right: 8px; vertical-align: middle; fill: currentColor; }}
 </style>
 </head>
 <body>
@@ -814,7 +836,11 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr class="group-header"><td colspan="2">Tools</td></tr>
 <tr><td>Downloads</td><td class="shortcut">Ctrl+J</td></tr>
 <tr><td>Settings</td><td class="shortcut">Ctrl+,</td></tr>
-<tr><td>Developer Tools</td><td class="shortcut">F12</td></tr><tr><td>Toggle Theme</td><td class="shortcut">Ctrl+Shift+T</td></tr>
+<tr><td>Developer Tools</td><td class="shortcut">F12</td></tr>
+<tr><td>Clear Console</td><td class="shortcut">Ctrl+K</td></tr>
+<tr><td>Console</td><td class="shortcut">Ctrl+I</td></tr>
+<tr><td>Scroll Console</td><td class="shortcut">↑ ↓ PgUp PgDown Home End</td></tr>
+<tr><td>Toggle Theme</td><td class="shortcut">Ctrl+Shift+T</td></tr>
 <tr class="group-header"><td colspan="2">Bookmarks &amp; History</td></tr>
 <tr><td>Show All History</td><td class="shortcut">Ctrl+H</td></tr>
 <tr><td>Add Bookmark</td><td class="shortcut">Ctrl+D</td></tr>

@@ -1,7 +1,9 @@
 //! Browser chrome theme definitions.
 //!
 //! Themes drive the colors of the toolbar, menus, address bar, and built-in
-//! `about:` pages so users can choose a light or dark appearance.
+//! `about:` pages. Select a theme by name with [`Theme::from_name`], supplying
+//! an explicit `system_light` flag to resolve the [`ThemeName::System`]
+//! variant.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,7 @@ pub struct Theme {
     pub address_bar_bg: (u8, u8, u8),
     pub address_bar_border: (u8, u8, u8),
     pub address_bar_focus_border: (u8, u8, u8),
+    pub address_bar_secure_border: (u8, u8, u8),
     pub address_bar_shadow: (u8, u8, u8, u8),
     pub menu_active_bg: (u8, u8, u8),
     pub menu_active_fg: (u8, u8, u8),
@@ -74,6 +77,7 @@ impl Theme {
             address_bar_bg: (0xff, 0xff, 0xff),
             address_bar_border: (0xcc, 0xcc, 0xcc),
             address_bar_focus_border: (0x1a, 0x73, 0xe8),
+            address_bar_secure_border: (0x99, 0xcc, 0x99),
             address_bar_shadow: (0x00, 0x00, 0x00, 0x16),
             menu_active_bg: (0x22, 0x77, 0xee),
             menu_active_fg: (0xff, 0xff, 0xff),
@@ -114,6 +118,7 @@ impl Theme {
             address_bar_bg: (0x30, 0x31, 0x34),
             address_bar_border: (0x55, 0x55, 0x55),
             address_bar_focus_border: (0x8a, 0xb4, 0xf8),
+            address_bar_secure_border: (0x55, 0x88, 0x55),
             address_bar_shadow: (0x00, 0x00, 0x00, 0x55),
             menu_active_bg: (0x44, 0x77, 0xcc),
             menu_active_fg: (0xff, 0xff, 0xff),
@@ -140,26 +145,28 @@ impl Theme {
     }
 
     pub fn system(pref: bool) -> Self {
-        if pref {
-            Self::light()
-        } else {
-            Self::dark()
-        }
+        let mut theme = if pref { Self::light() } else { Self::dark() };
+        theme.name = ThemeName::System;
+        theme
     }
 
+    /// Returns whether the system prefers a light color scheme.
+    ///
+    /// This is a placeholder for actual OS-level detection; it currently
+    /// defaults to `true` (light).
     pub fn system_preference_light() -> bool {
-        match std::env::var("INCOGNIDIUM_FORCE_THEME").as_deref() {
-            Ok("dark") => false,
-            Ok("light") => true,
-            _ => true,
-        }
+        true
     }
 
-    pub fn from_name(name: ThemeName) -> Self {
+    /// Resolve a theme from a [`ThemeName`].
+    ///
+    /// `system_light` is used only when `name` is [`ThemeName::System`];
+    /// `true` selects the light theme and `false` selects the dark theme.
+    pub fn from_name(name: ThemeName, system_light: bool) -> Self {
         match name {
             ThemeName::Light => Self::light(),
             ThemeName::Dark => Self::dark(),
-            ThemeName::System => Self::system(Self::system_preference_light()),
+            ThemeName::System => Self::system(system_light),
         }
     }
 
@@ -173,7 +180,8 @@ impl Theme {
 
     pub fn css_variables(&self) -> String {
         format!(
-            ":root {{ --bg: {}; --fg: {}; --muted: {}; --container: {}; --border: {}; --link: {}; --accent: {}; }}\n",
+            ":root {{ --bg: {}; --fg: {}; --muted: {}; --container: {}; --border: {}; \
+             --link: {}; --accent: {}; }}\n",
             self.page_bg,
             self.page_fg,
             self.page_muted,
@@ -210,6 +218,10 @@ impl Theme {
                 self.menu_active_bg = (r, g, b);
                 self.dropdown_hover_bg = (r, g, b);
                 self.selection_highlight = (r, g, b, self.selection_highlight.3);
+                let sr = ((r as u16 + 255) / 2) as u8;
+                let sg = ((g as u16 + 255) / 2) as u8;
+                let sb = ((b as u16 + 255) / 2) as u8;
+                self.address_bar_secure_border = (sr, sg, sb);
             }
         }
         self
@@ -222,14 +234,50 @@ mod tests {
 
     #[test]
     fn accent_color_changes_accent_when_given_valid_hex() {
-        let theme = Theme::light().with_accent_color(Some("#ff0000"));
+        let theme = Theme::from_name(ThemeName::Light, true).with_accent_color(Some("#ff0000"));
         assert_eq!(theme.accent, (255, 0, 0));
     }
 
     #[test]
     fn accent_color_leaves_default_accent_when_none() {
-        let default = Theme::light();
+        let default = Theme::from_name(ThemeName::Light, true);
         let theme = default.with_accent_color(None);
         assert_eq!(theme.accent, default.accent);
+    }
+
+    #[test]
+    fn from_name_selects_light_theme() {
+        let theme = Theme::from_name(ThemeName::Light, false);
+        assert_eq!(theme.name, ThemeName::Light);
+        assert_eq!(theme.page_bg, "#f5f5f5");
+    }
+
+    #[test]
+    fn from_name_selects_dark_theme() {
+        let theme = Theme::from_name(ThemeName::Dark, true);
+        assert_eq!(theme.name, ThemeName::Dark);
+        assert_eq!(theme.page_bg, "#1a1a1a");
+    }
+
+    #[test]
+    fn from_name_uses_system_light_flag() {
+        let light = Theme::from_name(ThemeName::System, true);
+        let dark = Theme::from_name(ThemeName::System, false);
+        assert_eq!(light.name, ThemeName::System);
+        assert_eq!(dark.name, ThemeName::System);
+        assert_eq!(light.page_bg, "#f5f5f5");
+        assert_eq!(dark.page_bg, "#1a1a1a");
+    }
+
+    #[test]
+    fn system_preference_light_defaults_to_true() {
+        assert!(Theme::system_preference_light());
+    }
+
+    #[test]
+    fn system_respects_default_system_preference() {
+        let theme = Theme::system(Theme::system_preference_light());
+        assert_eq!(theme.name, ThemeName::System);
+        assert_eq!(theme.page_bg, "#f5f5f5");
     }
 }

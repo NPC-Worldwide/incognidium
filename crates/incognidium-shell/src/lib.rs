@@ -314,9 +314,18 @@ pub fn fetch_solving_challenges_engine(
     const MAX_ROUNDS: usize = 4;
     let mut current_url = url.to_string();
 
-    for _round in 0..MAX_ROUNDS {
+    for round in 0..MAX_ROUNDS {
         let resp = incognidium_net::fetch_url(&current_url)?;
-        if !incognidium_net::looks_like_js_challenge(&resp) {
+        let is_challenge = incognidium_net::looks_like_js_challenge(&resp);
+        eprintln!(
+            "[challenge] round={} url={} status={} len={} is_challenge={}",
+            round,
+            current_url,
+            resp.status,
+            resp.body.len(),
+            is_challenge
+        );
+        if !is_challenge {
             return Ok(resp);
         }
 
@@ -324,6 +333,7 @@ pub fn fetch_solving_challenges_engine(
         // form submission they trigger.
         let doc = incognidium_html::parse_html(&resp.body);
         let scripts = collect_scripts(&doc, &resp.url);
+        eprintln!("[challenge] scripts collected: {}", scripts.len());
         let mut cache = std::collections::HashMap::new();
         crate::engine_bridge::take_pending_form_submission();
         let _ = execute_scripts_on_doc(doc, &scripts, &mut cache, &resp.url, 1024.0, 768.0);
@@ -333,6 +343,7 @@ pub fn fetch_solving_challenges_engine(
             None => {
                 // Challenge could not be solved by the engine; return it as-is
                 // so the caller can render the interstitial rather than fail.
+                eprintln!("[challenge] no form submission produced by JS; giving up");
                 return Ok(resp);
             }
         };
@@ -740,7 +751,7 @@ pub fn form_submission_to_fetch_request(
     );
     headers.insert(
         "User-Agent".to_string(),
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36".to_string(),
+        incognidium_net::user_agent().to_string(),
     );
     headers.insert("Referer".to_string(), base_url.to_string());
     if !submission.method.eq_ignore_ascii_case("GET") {

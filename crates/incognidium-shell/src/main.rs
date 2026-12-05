@@ -9,8 +9,8 @@ use arboard::Clipboard;
 
 mod chrome_ui;
 use chrome_ui::{
-    draw_chevron, draw_selection_highlight, DownloadManager, TextSelection, ToolbarButton,
-    BTN_BACK_X, BTN_SETTINGS_X,
+    draw_chevron, draw_scrollbar, draw_selection_highlight, DownloadManager, TextSelection,
+    ToolbarButton, BTN_BACK_X, BTN_SETTINGS_X,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -52,48 +52,27 @@ const MENU_BAR_HEIGHT: u32 = 32;
 const STATUS_BAR_HEIGHT: u32 = 22;
 const CHROME_HEIGHT: u32 = TOOLBAR_HEIGHT + MENU_BAR_HEIGHT + STATUS_BAR_HEIGHT;
 const ADDR_BAR_LEFT: f32 = 286.0;
-const SECURITY_INDICATOR_WIDTH: f32 = 32.0;
+
 const ADDR_BAR_TOP: f32 = 6.0;
 const ADDR_BAR_HEIGHT: f32 = 28.0;
 const ADDR_BAR_RIGHT_MARGIN: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SecurityIndicator {
+enum SecurityScheme {
     Secure,
     Insecure,
-    None,
+    Local,
 }
 
-impl SecurityIndicator {
+impl SecurityScheme {
     fn from_url(url: &str) -> Self {
         if url.starts_with("https://") {
-            SecurityIndicator::Secure
+            SecurityScheme::Secure
         } else if url.starts_with("http://") {
-            SecurityIndicator::Insecure
+            SecurityScheme::Insecure
         } else {
-            SecurityIndicator::None
+            SecurityScheme::Local
         }
-    }
-
-    fn symbol(&self) -> &'static str {
-        match *self {
-            SecurityIndicator::Secure => "🔒",
-            SecurityIndicator::Insecure => "⚠",
-            SecurityIndicator::None => "",
-        }
-    }
-
-    fn draw(&self, pixmap: &mut Pixmap, x: f32, y: f32, size: f32, theme: &Theme) {
-        let s = self.symbol();
-        if s.is_empty() {
-            return;
-        }
-        let color = match *self {
-            SecurityIndicator::Secure => theme.accent,
-            SecurityIndicator::Insecure => (0xdd, 0x66, 0x22),
-            SecurityIndicator::None => return,
-        };
-        draw_toolbar_text(pixmap, x, y, s, color.0, color.1, color.2, size);
     }
 }
 const CONTENT_TOP_HEIGHT: u32 = MENU_BAR_HEIGHT + TOOLBAR_HEIGHT;
@@ -309,10 +288,16 @@ struct App {
     address_select_start: usize,
     address_select_end: usize,
 
+    // Address-bar multi-click tracking (double-click selects word, triple-click selects all)
+    last_address_click_time: Instant,
+    last_address_click_pos: (f32, f32),
+    address_click_count: u32,
+
     // Toolbar interaction
     toolbar_button_press: Option<(ToolbarButton, Instant)>,
     button_hint: Option<String>,
     button_hint_until: Option<Instant>,
+    address_copy_hint_until: Option<Instant>,
 
     // Mouse state
     mouse_down: bool,
@@ -423,6 +408,8 @@ struct App {
     console_lines: Vec<String>,
     console_scroll: f32,
     console_copy_button_rect: Option<(f32, f32, f32, f32)>,
+    console_focused: bool,
+    console_clear_button_rect: Option<(f32, f32, f32, f32)>,
 
     // Right-click context menu
     context_menu: Option<ContextMenu>,
@@ -488,8 +475,8 @@ impl App {
         settings: Settings,
         pending_initial_load: Arc<Mutex<Option<Result<(String, String), String>>>>,
     ) -> Self {
-        let theme =
-            Theme::from_name(settings.theme).with_accent_color(settings.accent_color.as_deref());
+        let theme = Theme::from_name(settings.theme, true)
+            .with_accent_color(settings.accent_color.as_deref());
         App {
             html_content: initial_html,
             current_url: initial_url.clone(),
@@ -514,9 +501,13 @@ impl App {
             address_all_selected: false,
             address_select_start: 0,
             address_select_end: 0,
+            last_address_click_time: Instant::now(),
+            last_address_click_pos: (0.0, 0.0),
+            address_click_count: 0,
             toolbar_button_press: None,
             button_hint: None,
             button_hint_until: None,
+            address_copy_hint_until: None,
             mouse_down: false,
             mouse_press_pos: (0.0, 0.0),
             selection: TextSelection::new(),
@@ -565,10 +556,41 @@ impl App {
             console_lines: Vec::new(),
             console_scroll: 0.0,
             console_copy_button_rect: None,
+            console_focused: false,
+            console_clear_button_rect: None,
             context_menu: None,
             bookmark_hit_rects: Vec::new(),
             bookmark_overflow_menu: None,
         }
+    }
+
+    fn console_metrics(&self) -> (f32, f32, usize, f32) {
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            * self.zoom_factor;
+        let size = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size())
+            .unwrap_or_else(|| winit::dpi::PhysicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let pad = 12.0 * scale;
+        let line_h = 18.0 * scale;
+        let header_h = 28.0 * scale;
+        let overlay_h = (240.0 * scale)
+            .min(size.height as f32 - CHROME_HEIGHT as f32 * scale - pad * 2.0)
+            .max(80.0);
+        let content_h = overlay_h - header_h;
+        let visible_lines = (content_h / line_h).floor() as usize;
+        let max_scroll = (self.console_lines.len().saturating_sub(visible_lines)) as f32 * line_h;
+        (line_h, content_h, visible_lines, max_scroll.max(0.0))
+    }
+
+    fn clamp_console_scroll(&mut self) {
+        let (_, _, _, max_scroll) = self.console_metrics();
+        self.console_scroll = self.console_scroll.clamp(0.0, max_scroll);
     }
 
     fn log_console(&mut self, line: String) {
@@ -576,7 +598,9 @@ impl App {
         if self.console_lines.len() > 500 {
             self.console_lines.remove(0);
         }
-        self.console_scroll = self.console_lines.len().saturating_sub(12) as f32 * 18.0;
+        let (_, _, _, max_scroll) = self.console_metrics();
+        self.console_scroll = max_scroll;
+        self.clamp_console_scroll();
         // Ensure the in-app console is visible for any log line so users don't
         // miss critical output while troubleshooting.
         if !self.console_visible {
@@ -633,7 +657,8 @@ impl App {
         // Handle quick-action "add bookmark" before any other navigation.
         if url_str == "about:add-bookmark" {
             self.add_bookmark();
-            self.button_hint = Some("Bookmark added".to_string());
+            self.button_hint = Some("Bookmarked".to_string());
+            self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
             self.navigate("about:bookmarks");
             return;
         }
@@ -684,7 +709,11 @@ impl App {
             }
             if let Some(ref accent) = new_accent_color {
                 let trimmed = accent.trim();
-                let base_accent = incognidium_chrome::Theme::from_name(self.settings.theme).accent;
+                let base_accent = incognidium_chrome::Theme::from_name(
+                    self.settings.theme,
+                    self.system_theme_light,
+                )
+                .accent;
                 let base_hex = format!(
                     "#{:02x}{:02x}{:02x}",
                     base_accent.0, base_accent.1, base_accent.2
@@ -1262,6 +1291,7 @@ impl App {
                             eprintln!("Failed to save bookmarks: {e}");
                         }
                         self.button_hint = Some("Bookmark removed".to_string());
+                        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                         render_url = "about:bookmarks".to_string();
                     }
                 }
@@ -1731,11 +1761,33 @@ impl App {
         let chrome_h_px = self.chrome_height();
         let bookmarks_visible = self.bookmarks_bar_visible();
         let bbh_px = self.bookmarks_bar_height();
-        let surface = match &mut self.surface {
-            Some(s) => s,
-            None => return,
+        let frame_angle = (self.frame_count % 60) as f32 * 6.0;
+        let can_back = self.history_pos > 0;
+        let can_fwd = self.history_pos + 1 < self.history.len();
+        let navigating = self.is_navigating();
+        let reloading = self.images_loading.load(Ordering::SeqCst) || navigating;
+        let now = Instant::now();
+        // Status bar label: hovered link URL takes priority; otherwise show
+        // the current page title and URL when the title differs from the URL,
+        // falling back to transient hints/status messages.
+        let status_text: Option<String> = if self.hover_url.is_some() {
+            None
+        } else if self.button_hint_until.is_some() {
+            self.button_hint.clone()
+        } else {
+            let title = self.current_page_title();
+            let url = &self.current_url;
+            if !title.is_empty() && title != *url {
+                Some(format!("{} — {}", title, url))
+            } else if !url.is_empty() {
+                Some(url.clone())
+            } else {
+                self.button_hint
+                    .as_deref()
+                    .or(self.status_message.as_deref())
+                    .map(|s| s.to_string())
+            }
         };
-
         // No hamburger menu; menu bar handles all actions.
         let width = (phys_width as f32 / scale).max(1.0) as u32;
         let height = (phys_height as f32 / scale).max(1.0) as u32;
@@ -2118,12 +2170,6 @@ impl App {
 
             self.bookmark_hit_rects = bookmark_hit_rects;
         }
-
-        let frame_angle = (self.frame_count % 60) as f32 * 6.0;
-        let can_back = self.history_pos > 0;
-        let can_fwd = self.history_pos + 1 < self.history.len();
-        let reloading = self.images_loading.load(Ordering::SeqCst);
-        let now = Instant::now();
         let press = self
             .toolbar_button_press
             .as_ref()
@@ -2133,9 +2179,10 @@ impl App {
                 ToolbarButton::Back => can_back,
                 ToolbarButton::Forward => can_fwd,
                 ToolbarButton::Stop => reloading,
-                ToolbarButton::Reload => !reloading,
+                ToolbarButton::Reload => true,
                 _ => true,
             };
+            // Treat the reload button as a stop button while a page is loading.
             let is_loading = matches!(btn, ToolbarButton::Reload) && reloading;
             let hovered = ToolbarButton::from_point(cursor_x, cursor_y) == Some(*btn);
             let elapsed = press
@@ -2173,30 +2220,13 @@ impl App {
             }
         }
 
-        // Security indicator to the left of the address bar
-        let indicator = SecurityIndicator::from_url(&self.current_url);
-        let indicator_size = 1.0;
-        let symbol = indicator.symbol();
-        let symbol_w = measure_toolbar_text(symbol, indicator_size);
-        let indicator_x = (ADDR_BAR_LEFT - SECURITY_INDICATOR_WIDTH
-            + (SECURITY_INDICATOR_WIDTH - symbol_w) * 0.5)
-            * scale;
-        let indicator_y = (MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP + ADDR_BAR_HEIGHT * 0.68) * scale;
-        indicator.draw(
-            &mut full,
-            indicator_x,
-            indicator_y,
-            indicator_size,
-            &self.theme,
-        );
-
         // Address bar
         let toolbar_right = (BTN_SETTINGS_X + BTN_SIZE + BTN_BACK_X) * scale;
         let min_addr_left = toolbar_right + 12.0 * scale;
         let natural_addr_width =
             phys_width as f32 - ADDR_BAR_LEFT * scale - ADDR_BAR_RIGHT_MARGIN * scale;
         let addr_width = natural_addr_width.max(min_addr_left - ADDR_BAR_LEFT * scale);
-        let is_https = self.current_url.starts_with("https://");
+        let security_scheme = SecurityScheme::from_url(&self.current_url);
         draw_address_bar(
             &mut full,
             ADDR_BAR_LEFT * scale,
@@ -2209,11 +2239,47 @@ impl App {
             self.address_all_selected,
             self.address_select_start,
             self.address_select_end,
-            is_https,
+            security_scheme,
             bookmarked,
             scale,
             &self.theme,
         );
+        // Show a transient "Copied" hint next to the address bar after Ctrl+C.
+        if let Some(until) = self.address_copy_hint_until {
+            if Instant::now() < until {
+                let hint = "Copied";
+                let hint_scale = scale * 0.75;
+                let hint_pad = 8.0 * scale;
+                let hint_h = ADDR_BAR_HEIGHT * scale * 0.78;
+                let hint_text_w = measure_toolbar_text(hint, hint_scale);
+                let hint_w = hint_text_w + hint_pad * 2.0;
+                let hint_x = ADDR_BAR_LEFT * scale + addr_width + 10.0 * scale;
+                let hint_y = (MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP) * scale
+                    + (ADDR_BAR_HEIGHT * scale - hint_h) * 0.5;
+                let accent = self.theme.accent;
+                draw_rounded_rect(
+                    &mut full,
+                    hint_x,
+                    hint_y,
+                    hint_w,
+                    hint_h,
+                    4.0 * scale,
+                    accent.0,
+                    accent.1,
+                    accent.2,
+                );
+                draw_toolbar_text(
+                    &mut full,
+                    hint_x + hint_pad,
+                    hint_y + hint_h * 0.68,
+                    hint,
+                    0xff,
+                    0xff,
+                    0xff,
+                    hint_scale,
+                );
+            }
+        }
 
         // Loading bar under toolbar when async resources are still fetching
         if reloading {
@@ -2249,7 +2315,41 @@ impl App {
             }
         }
 
-        // Highlight any active page text selection before compositing
+        // Status-bar loading progress indicator: a small marquee bar and text
+        // that appears over the status bar while a page or its resources load.
+        if reloading {
+            let status_bar_y = phys_height as f32 - (STATUS_BAR_HEIGHT as f32 * scale);
+            let status_h = STATUS_BAR_HEIGHT as f32 * scale;
+            let pad = 8.0 * scale;
+            let progress_w = (120.0 * scale).min(phys_width as f32 * 0.25);
+            let progress_h = status_h * 0.4;
+            let progress_x = phys_width as f32 - progress_w - pad;
+            let progress_y = status_bar_y + (status_h - progress_h) * 0.5;
+            let track = self.theme.toolbar_border;
+            draw_toolbar_rect(
+                &mut full, progress_x, progress_y, progress_w, progress_h, track.0, track.1,
+                track.2,
+            );
+            let marquee =
+                ((self.frame_count % 90) as f32 / 90.0) * progress_w * 1.4 - progress_w * 0.2;
+            let m0 = marquee.max(0.0);
+            let m1 = (marquee + progress_w * 0.4).min(progress_w);
+            if m1 > m0 {
+                let accent = self.theme.accent;
+                draw_toolbar_rect(
+                    &mut full,
+                    progress_x + m0,
+                    progress_y,
+                    m1 - m0,
+                    progress_h,
+                    accent.0,
+                    accent.1,
+                    accent.2,
+                );
+            }
+        }
+
+        // Highlight any active page text selection before compositing.
         draw_selection_highlight(
             &mut pixmap,
             &self.selection,
@@ -2336,14 +2436,8 @@ impl App {
             );
         }
 
-        // Show transient button hints / loading status in the bottom-left when no
-        // link is hovered. They overlay the status bar background.
-        let status_text = self
-            .button_hint
-            .as_deref()
-            .or(self.status_message.as_deref());
         if self.hover_url.is_none() {
-            if let Some(text) = status_text {
+            if let Some(text) = status_text.as_deref() {
                 let bar_h = STATUS_BAR_HEIGHT as f32 * scale;
                 let pad = 8.0 * scale;
                 let label = if text.len() > 120 {
@@ -2391,7 +2485,7 @@ impl App {
 
         // Draw in-app console overlay at the bottom of the window when visible.
         if self.console_visible {
-            self.console_copy_button_rect = Some(Self::draw_console_overlay(
+            let (copy_rect, clear_rect) = Self::draw_console_overlay(
                 &mut full,
                 scale,
                 phys_width,
@@ -2399,9 +2493,12 @@ impl App {
                 &self.console_lines,
                 self.console_scroll,
                 &self.theme,
-            ));
+            );
+            self.console_copy_button_rect = Some(copy_rect);
+            self.console_clear_button_rect = Some(clear_rect);
         } else {
             self.console_copy_button_rect = None;
+            self.console_clear_button_rect = None;
         }
 
         // Draw right-click context menu on top of everything.
@@ -2417,9 +2514,24 @@ impl App {
             }
         }
 
+        let chrome_h = self.chrome_height() as f32;
+        draw_zoom_flash(
+            &mut full,
+            &mut self.zoom_flash,
+            &self.theme,
+            chrome_h,
+            scale,
+            phys_width,
+            phys_height,
+        );
+
         // Copy the fully composed frame (page + chrome + overlays) to the window
         // surface and present it. This must happen after every overlay is drawn,
         // otherwise the status bar, console, and context menu would never appear.
+        let surface = match &mut self.surface {
+            Some(s) => s,
+            None => return,
+        };
         if let Err(e) = surface.resize(
             NonZeroU32::new(phys_width).unwrap(),
             NonZeroU32::new(phys_height).unwrap(),
@@ -2454,9 +2566,34 @@ impl App {
             eprintln!("[chrome] render: present failed: {e}");
             return;
         }
-
-        // Sync state to devtools bridge
         self.sync_devtools(&full);
+    }
+
+    fn console_overlay_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        if !self.console_visible {
+            return None;
+        }
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            * self.zoom_factor;
+        let size = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size())
+            .unwrap_or_else(|| winit::dpi::PhysicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let pad = 12.0 * scale;
+        let overlay_w = (400.0 * scale)
+            .min(size.width as f32 - pad * 2.0)
+            .max(120.0);
+        let overlay_h = (240.0 * scale)
+            .min(size.height as f32 - CHROME_HEIGHT as f32 * scale - pad * 2.0)
+            .max(80.0);
+        let x = size.width as f32 - overlay_w - pad;
+        let y = size.height as f32 - STATUS_BAR_HEIGHT as f32 * scale - overlay_h - pad;
+        Some((x, y, overlay_w, overlay_h))
     }
 
     fn handle_mouse_press(&mut self, x: f64, y: f64) {
@@ -2510,6 +2647,20 @@ impl App {
                         return;
                     }
                     self.bookmark_overflow_menu = None;
+                    self.request_redraw();
+                }
+            }
+        }
+        // Focus the console overlay when pressing inside it, unfocus when pressing outside.
+        if self.console_visible {
+            if let Some((cx, cy, cw, ch)) = self.console_overlay_rect() {
+                let inside = phys_x >= cx && phys_x <= cx + cw && phys_y >= cy && phys_y <= cy + ch;
+                if inside {
+                    self.console_focused = true;
+                    self.request_redraw();
+                    return;
+                } else if self.console_focused {
+                    self.console_focused = false;
                     self.request_redraw();
                 }
             }
@@ -2808,6 +2959,19 @@ impl App {
             }
         }
 
+        // Console overlay clear button click.
+        if self.console_visible {
+            if let Some((bx, by, bw, bh)) = self.console_clear_button_rect {
+                if phys_x >= bx && phys_x <= bx + bw && phys_y >= by && phys_y <= by + bh {
+                    self.console_lines.clear();
+                    self.console_scroll = 0.0;
+                    self.button_hint = Some("Console cleared".to_string());
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+
         // Find bar button clicks: previous / next match, close.
         if self.find_bar_visible {
             let phys_width = self
@@ -2921,55 +3085,8 @@ impl App {
             // Address bar
             if logical_x >= ADDR_BAR_LEFT && (addr_y..addr_y + ADDR_BAR_HEIGHT).contains(&logical_y)
             {
-                let addr_w = window_width - ADDR_BAR_LEFT - ADDR_BAR_RIGHT_MARGIN;
-                let star_size = ADDR_BAR_STAR_SIZE;
-                let star_margin = ADDR_BAR_STAR_MARGIN;
-                let star_x0 = ADDR_BAR_LEFT + addr_w - star_margin - star_size;
-                let star_y0 = addr_y + (ADDR_BAR_HEIGHT - star_size) / 2.0;
-                if logical_x >= star_x0
-                    && logical_x <= star_x0 + star_size
-                    && logical_y >= star_y0
-                    && logical_y <= star_y0 + star_size
-                {
-                    self.toggle_bookmark();
-                    return;
-                }
                 let idx = address_bar_cursor_index(&self.address_text, logical_x, scale);
-                if self.address_select_start != self.address_select_end {
-                    // Drag created a range selection; keep it.
-                    let was_focused = self.address_focused;
-                    self.address_focused = true;
-                    self.address_all_selected = false;
-                    self.cursor_pos = idx;
-                    self.focused_input = None;
-                    eprintln!(
-                        "[address-bar] was_focused={} all_selected={} select_start={} select_end={} cursor_pos={}",
-                        was_focused,
-                        self.address_all_selected,
-                        self.address_select_start,
-                        self.address_select_end,
-                        self.cursor_pos
-                    );
-                    self.refresh_address_suggestions();
-                    self.request_redraw();
-                    return;
-                }
-                let was_focused = self.address_focused;
-                self.address_focused = true;
-                self.address_select_start = 0;
-                self.address_select_end = 0;
-                if was_focused {
-                    // Already editing: place the caret at the click point instead
-                    // of re-selecting everything on every click.
-                    self.address_all_selected = false;
-                    self.cursor_pos = idx;
-                } else {
-                    // First focus: select the whole URL so typing replaces it.
-                    self.address_all_selected = true;
-                    self.cursor_pos = self.address_text.len();
-                }
-                self.refresh_address_suggestions();
-                self.request_redraw();
+                self.handle_address_bar_click(logical_x, logical_y, idx, scale, window_width);
                 return;
             }
             return;
@@ -3057,6 +3174,62 @@ impl App {
         self.request_redraw();
     }
 
+    fn handle_console_key(&mut self, event: &KeyEvent) -> bool {
+        if !(self.console_visible
+            && self.console_focused
+            && !self.address_focused
+            && !self.find_bar_visible
+            && self.focused_input.is_none())
+        {
+            return false;
+        }
+        let (line_h, content_h, _visible_lines, max_scroll) = self.console_metrics();
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => {
+                self.console_scroll = (self.console_scroll - line_h).max(0.0);
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.console_scroll = (self.console_scroll + line_h).min(max_scroll);
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.console_scroll = (self.console_scroll - content_h).max(0.0);
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::PageDown) => {
+                self.console_scroll = (self.console_scroll + content_h).min(max_scroll);
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Home) => {
+                self.console_scroll = 0.0;
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::End) => {
+                self.console_scroll = max_scroll;
+                self.clamp_console_scroll();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.console_focused = false;
+                self.request_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_key(&mut self, event: &KeyEvent) {
         if event.state != ElementState::Pressed {
             return;
@@ -3075,6 +3248,10 @@ impl App {
         if self.handle_menu_keys(event) {
             return;
         }
+        if self.handle_console_key(event) {
+            return;
+        }
+
         if !self.address_focused && self.focused_input.is_some() {
             if self.handle_input_key(event) {
                 return;
@@ -3110,26 +3287,39 @@ impl App {
                 Key::Named(NamedKey::F12) => {
                     self.navigate("about:source");
                 }
-                Key::Character(ch) if self.modifiers.control_key() && ch == "q" => {
-                    std::process::exit(0);
+                Key::Named(NamedKey::F3) => {
+                    if self.find_bar_visible && !self.find_matches.is_empty() {
+                        self.find_current = (self.find_current + 1) % self.find_matches.len();
+                        self.scroll_to_find_match();
+                    }
+                }
+                Key::Character(ch)
+                    if self.modifiers.shift_key()
+                        && (ch.eq_ignore_ascii_case("f3") || ch == "F3") =>
+                {
+                    if self.find_bar_visible && !self.find_matches.is_empty() {
+                        self.find_current = if self.find_current == 0 {
+                            self.find_matches.len() - 1
+                        } else {
+                            self.find_current - 1
+                        };
+                        self.scroll_to_find_match();
+                    }
                 }
                 Key::Character(ch)
                     if self.modifiers.control_key()
                         && ch.eq_ignore_ascii_case("f")
                         && !self.modifiers.shift_key() =>
                 {
-                    if self.find_bar_visible {
-                        self.close_find_bar();
-                    } else {
-                        self.find_bar_visible = true;
-                        self.find_cursor_pos = self.find_query.len();
-                        self.find_all_selected = false;
-                        self.find_select_start = 0;
-                        self.find_select_end = 0;
-                        self.find_cursor_blink_start = Instant::now();
-                        self.find_cursor_blink_phase = true;
-                        self.request_redraw();
-                    }
+                    self.find_bar_visible = true;
+                    self.find_all_selected = true;
+                    self.find_select_start = 0;
+                    self.find_select_end = self.find_query.chars().count();
+                    self.find_cursor_pos = self.find_select_end;
+                    self.find_cursor_blink_start = Instant::now();
+                    self.find_cursor_blink_phase = true;
+                    self.request_redraw();
+                    return;
                 }
                 Key::Character(ch) if self.modifiers.control_key() && ch == "g" => {
                     if self.find_bar_visible && !self.find_matches.is_empty() {
@@ -3164,7 +3354,9 @@ impl App {
                     return;
                 }
                 Key::Named(NamedKey::Enter) => {
-                    if !self.find_matches.is_empty() {
+                    if self.find_query.is_empty() {
+                        self.close_find_bar();
+                    } else if !self.find_matches.is_empty() {
                         self.find_current = (self.find_current + 1) % self.find_matches.len();
                         self.scroll_to_find_match();
                     }
@@ -3220,6 +3412,50 @@ impl App {
                         self.update_find_matches();
                         self.request_redraw();
                     }
+                    return;
+                }
+                Key::Character(ch)
+                    if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && ch.eq_ignore_ascii_case("h") =>
+                {
+                    self.find_query.clear();
+                    self.find_cursor_pos = 0;
+                    self.find_all_selected = false;
+                    self.find_select_start = 0;
+                    self.find_select_end = 0;
+                    self.update_find_matches();
+                    self.request_redraw();
+                    return;
+                }
+                Key::Character(ch)
+                    if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && ch.eq_ignore_ascii_case("w") =>
+                {
+                    let chars: Vec<char> = self.find_query.chars().collect();
+                    let pos = self.find_cursor_pos.min(chars.len());
+                    let start = if pos == 0 {
+                        0
+                    } else {
+                        let mut i = pos;
+                        while i > 0 && chars[i - 1].is_whitespace() {
+                            i -= 1;
+                        }
+                        while i > 0 && !chars[i - 1].is_whitespace() {
+                            i -= 1;
+                        }
+                        i
+                    };
+                    if start < pos {
+                        let mut chars = chars;
+                        chars.drain(start..pos);
+                        self.find_query = chars.into_iter().collect();
+                    }
+                    self.find_cursor_pos = start;
+                    self.find_all_selected = false;
+                    self.find_select_start = start;
+                    self.find_select_end = start;
+                    self.update_find_matches();
+                    self.request_redraw();
                     return;
                 }
                 Key::Named(NamedKey::Delete) => {
@@ -3534,6 +3770,8 @@ impl App {
                 match lower.as_str() {
                     "a" => {
                         self.address_all_selected = true;
+                        self.address_select_start = 0;
+                        self.address_select_end = self.address_text.len();
                         self.cursor_pos = self.address_text.len();
                         self.request_redraw();
                     }
@@ -3543,6 +3781,9 @@ impl App {
                             if let Some(cb) = self.clipboard.as_mut() {
                                 let _ = cb.set_text(to_copy);
                             }
+                            self.address_copy_hint_until =
+                                Some(Instant::now() + Duration::from_millis(1500));
+                            self.request_redraw();
                         } else if !self.selection.text.is_empty() {
                             let to_copy = self.selection.text.clone();
                             if let Some(cb) = self.clipboard.as_mut() {
@@ -4045,12 +4286,13 @@ impl App {
             let iy = dy + i as f32 * item_h;
             let hovered = effective == Some(i);
             if hovered {
-                draw_toolbar_rect(
+                draw_rounded_rect(
                     pixmap,
                     dx + 2.0 * scale,
                     iy,
                     dw - 4.0 * scale,
                     item_h,
+                    3.0 * scale,
                     hover_bg.0,
                     hover_bg.1,
                     hover_bg.2,
@@ -4093,6 +4335,19 @@ impl App {
                 muted.2,
                 url_scale,
             );
+
+            // Draw a thin separator under every item except the last.
+            if i + 1 < address_suggestions.len() {
+                let border = theme.toolbar_border;
+                draw_rect_alpha(
+                    pixmap,
+                    dx + 4.0 * scale,
+                    iy + item_h - 1.0 * scale,
+                    dw - 8.0 * scale,
+                    1.0 * scale,
+                    (border.0, border.1, border.2, 40),
+                );
+            }
         }
         return hover_idx;
     }
@@ -4103,6 +4358,82 @@ impl App {
         self.address_select_start = 0;
         self.address_select_end = 0;
         self.cursor_pos = self.address_text.len();
+        self.refresh_address_suggestions();
+        self.request_redraw();
+    }
+
+    #[rustfmt::skip]
+    fn handle_address_bar_click(&mut self, logical_x: f32, logical_y: f32, idx: usize, _scale: f32, window_width: f32) {
+        let addr_y = MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP;
+        let addr_w = window_width - ADDR_BAR_LEFT - ADDR_BAR_RIGHT_MARGIN;
+        let star_size = ADDR_BAR_STAR_SIZE;
+        let star_margin = ADDR_BAR_STAR_MARGIN;
+        let star_x0 = ADDR_BAR_LEFT + addr_w - star_margin - star_size;
+        let star_y0 = addr_y + (ADDR_BAR_HEIGHT - star_size) / 2.0;
+        if logical_x >= star_x0
+            && logical_x <= star_x0 + star_size
+            && logical_y >= star_y0
+            && logical_y <= star_y0 + star_size
+        {
+            self.toggle_bookmark();
+            return;
+        }
+
+        let now = Instant::now();
+        const MULTI_CLICK_MS: u128 = 500;
+        const MULTI_CLICK_DIST: f32 = 5.0;
+        let dx = logical_x - self.last_address_click_pos.0;
+        let dy = logical_y - self.last_address_click_pos.1;
+        let elapsed = now.duration_since(self.last_address_click_time).as_millis();
+        let within_time = elapsed < MULTI_CLICK_MS;
+        let within_dist = (dx * dx + dy * dy).sqrt() < MULTI_CLICK_DIST;
+
+        if self.address_select_start != self.address_select_end && self.mouse_down {
+            self.address_focused = true;
+            self.address_all_selected = false;
+            self.address_click_count = 0;
+            self.cursor_pos = idx;
+            self.focused_input = None;
+            self.refresh_address_suggestions();
+            self.last_address_click_time = now;
+            self.last_address_click_pos = (logical_x, logical_y);
+            self.request_redraw();
+            return;
+        }
+
+        self.address_focused = true;
+        self.focused_input = None;
+
+        if within_time && within_dist {
+            self.address_click_count += 1;
+        } else {
+            self.address_click_count = 1;
+            self.last_address_click_pos = (logical_x, logical_y);
+        }
+        self.last_address_click_time = now;
+
+        match self.address_click_count {
+            2 => {
+                let (start, end) = address_word_range(&self.address_text, idx);
+                self.address_select_start = start;
+                self.address_select_end = end;
+                self.address_all_selected = false;
+                self.cursor_pos = end;
+            }
+            3 => {
+                self.address_select_start = 0;
+                self.address_select_end = self.address_text.len();
+                self.address_all_selected = true;
+                self.cursor_pos = self.address_text.len();
+            }
+            _ => {
+                self.address_select_start = 0;
+                self.address_select_end = 0;
+                self.address_all_selected = false;
+                self.cursor_pos = idx;
+            }
+        }
+
         self.refresh_address_suggestions();
         self.request_redraw();
     }
@@ -4141,7 +4472,7 @@ impl App {
 
     /// Resolve the effective theme from settings and the current OS preference.
     fn resolve_theme(&self) -> Theme {
-        Theme::from_name(self.settings.theme)
+        Theme::from_name(self.settings.theme, self.system_theme_light)
             .with_accent_color(self.settings.accent_color.as_deref())
     }
 
@@ -4275,6 +4606,19 @@ impl App {
                 self.focus_address_bar();
                 true
             }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("n") =>
+            {
+                let home = self.settings.homepage.clone();
+                self.navigate(&home);
+                true
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("q") => {
+                if let Some(ref w) = self.window {
+                    w.request_redraw();
+                }
+                std::process::exit(0);
+            }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("n") => {
                 let home = self.settings.homepage.clone();
                 self.navigate(&home);
@@ -4342,6 +4686,10 @@ impl App {
                 self.go_forward();
                 true
             }
+            Key::Named(NamedKey::Escape) if self.find_bar_visible => {
+                self.close_find_bar();
+                true
+            }
             Key::Named(NamedKey::Escape) if self.menu_active.is_some() => {
                 self.menu_active = None;
                 self.request_redraw();
@@ -4360,6 +4708,14 @@ impl App {
                 self.menu_active = Some(0);
                 self.menu_item_hover = None;
                 self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::F6) => {
+                self.focus_address_bar();
+                true
+            }
+            Key::Character(ch) if alt && ch.eq_ignore_ascii_case("d") => {
+                self.focus_address_bar();
                 true
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("u") => {
@@ -4386,6 +4742,22 @@ impl App {
                 self.toggle_theme();
                 true
             }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("i") =>
+            {
+                self.console_lines.clear();
+                self.console_scroll = 0.0;
+                self.button_hint = Some("Console cleared".to_string());
+                self.request_redraw();
+                true
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
+                self.console_lines.clear();
+                self.console_scroll = 0.0;
+                self.button_hint = Some("Console cleared".to_string());
+                self.request_redraw();
+                true
+            }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("i") => {
                 self.console_visible = !self.console_visible;
                 self.request_redraw();
@@ -4408,6 +4780,18 @@ impl App {
         self.request_redraw();
     }
 
+    /// True when the main document navigation is still in flight.
+    fn is_navigating(&self) -> bool {
+        // A navigation is active if the result slot is occupied and has the
+        // current generation. Older generations are stale and ignored.
+        self.pending_navigation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(gen, _)| *gen == self.navigation_generation)
+            .unwrap_or(false)
+    }
+
     fn current_page_title(&self) -> String {
         if let Some(ref cached) = self.cached_layout {
             extract_title(&cached.doc)
@@ -4425,6 +4809,7 @@ impl App {
         if self.bookmarks.iter().any(|b| b.url == url) {
             self.bookmarks.retain(|b| b.url != url);
             self.button_hint = Some("Bookmark removed".to_string());
+            self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
             log::info!("Bookmark removed: {}", url);
         } else {
             let title = self.current_page_title();
@@ -4438,7 +4823,8 @@ impl App {
                 url,
                 created_at: created,
             });
-            self.button_hint = Some("Bookmark added".to_string());
+            self.button_hint = Some("Bookmarked".to_string());
+            self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
         }
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             log::warn!("Failed to save bookmarks: {e}");
@@ -4811,22 +5197,22 @@ impl App {
             let iy = dy + 6.0 * scale + i as f32 * line_h;
             let item_y = iy + line_h * 0.68;
             let hovered = hover_item == Some(i);
-            if hovered {
-                draw_rounded_rect(
-                    full,
-                    dx + 4.0 * scale,
-                    iy,
-                    dw - 8.0 * scale,
-                    line_h,
-                    4.0 * scale,
-                    dropdown_hover_bg.0,
-                    dropdown_hover_bg.1,
-                    dropdown_hover_bg.2,
-                );
-            }
             let label_x = dx + pad + check_col + check_gap;
             match item {
                 MenuItem::Item(label, shortcut, separator_after, _disabled) => {
+                    if hovered {
+                        draw_rounded_rect(
+                            full,
+                            dx + 4.0 * scale,
+                            iy,
+                            dw - 8.0 * scale,
+                            line_h,
+                            4.0 * scale,
+                            dropdown_hover_bg.0,
+                            dropdown_hover_bg.1,
+                            dropdown_hover_bg.2,
+                        );
+                    }
                     let is_wired = matches!(
                         *label,
                         "Back"
@@ -4847,6 +5233,7 @@ impl App {
                             | "Select All"
                             | "Full Screen"
                             | "Toggle Theme"
+                            | "Quit"
                             | "Light"
                             | "Dark"
                             | "System"
@@ -4899,7 +5286,24 @@ impl App {
                     }
                 }
                 MenuItem::Submenu(label, _children) => {
-                    let fg = theme.chrome_fg;
+                    if hovered {
+                        draw_rounded_rect(
+                            full,
+                            dx + 4.0 * scale,
+                            iy,
+                            dw - 8.0 * scale,
+                            line_h,
+                            4.0 * scale,
+                            dropdown_hover_bg.0,
+                            dropdown_hover_bg.1,
+                            dropdown_hover_bg.2,
+                        );
+                    }
+                    let fg = if hovered {
+                        dropdown_hover_fg
+                    } else {
+                        theme.chrome_fg
+                    };
                     draw_toolbar_text(full, label_x, item_y, label, fg.0, fg.1, fg.2, scale);
                     let arrow = "▶";
                     let arrow_w = measure_toolbar_text(arrow, scale);
@@ -5226,7 +5630,7 @@ impl App {
 
         let display_query = query.to_string();
         let mut label = if match_count == 0 {
-            display_query.clone()
+            format!("{} — No matches", display_query)
         } else {
             format!("{} ({}/{})", display_query, current + 1, match_count)
         };
@@ -5329,7 +5733,7 @@ impl App {
         lines: &[String],
         scroll: f32,
         theme: &Theme,
-    ) -> (f32, f32, f32, f32) {
+    ) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
         let pad = 12.0 * scale;
         let line_h = 18.0 * scale;
         let header_h = 28.0 * scale;
@@ -5371,7 +5775,7 @@ impl App {
             border.2,
         );
 
-        // Header bar with title and copy button.
+        // Header bar with title, copy button and clear button.
         draw_toolbar_rect(full, x, y, overlay_w, header_h, bg.0, bg.1, bg.2);
         let title = "Console";
         draw_toolbar_text(
@@ -5415,6 +5819,35 @@ impl App {
         );
         let copy_button_rect = (copy_btn_x, copy_btn_y, copy_btn_w, copy_btn_h);
 
+        let clear_label = "Clear";
+        let clear_text_w = measure_toolbar_text(clear_label, copy_text_scale);
+        let clear_btn_w = clear_text_w + pad * 1.5;
+        let clear_btn_h = copy_btn_h;
+        let clear_btn_x = copy_btn_x - clear_btn_w - pad * 0.5;
+        let clear_btn_y = copy_btn_y;
+        draw_rounded_rect(
+            full,
+            clear_btn_x,
+            clear_btn_y,
+            clear_btn_w,
+            clear_btn_h,
+            4.0 * scale,
+            accent.0,
+            accent.1,
+            accent.2,
+        );
+        draw_toolbar_text(
+            full,
+            clear_btn_x + pad * 0.75,
+            clear_btn_y + clear_btn_h * 0.68,
+            clear_label,
+            255,
+            255,
+            255,
+            copy_text_scale,
+        );
+        let clear_button_rect = (clear_btn_x, clear_btn_y, clear_btn_w, clear_btn_h);
+
         let content_top = y + header_h;
         let content_h = overlay_h - header_h;
         let visible_lines = (content_h / line_h).floor() as usize;
@@ -5435,7 +5868,24 @@ impl App {
             draw_toolbar_text(full, x + pad, text_y, &line, fg.0, fg.1, fg.2, scale * 0.75);
         }
 
-        copy_button_rect
+        let scroll_bar_w = 4.0 * scale;
+        let scroll_bar_pad = 4.0 * scale;
+        let scroll_bar_x = x + overlay_w - scroll_bar_w - scroll_bar_pad;
+        let scroll_bar_y = content_top + scroll_bar_pad;
+        let scroll_bar_h = (content_h - scroll_bar_pad * 2.0).max(8.0);
+        draw_scrollbar(
+            full,
+            scroll_bar_x,
+            scroll_bar_y,
+            scroll_bar_w,
+            scroll_bar_h,
+            scroll,
+            max_scroll,
+            theme.toolbar_border,
+            theme.chrome_fg,
+            scroll_bar_w * 0.5,
+        );
+        (copy_button_rect, clear_button_rect)
     }
 
     fn draw_context_menu(
@@ -5579,12 +6029,14 @@ impl App {
                     let title = self.current_page_title();
                     self.add_bookmark_with_url(&resolved, &title);
                     self.button_hint = Some("Link bookmarked".to_string());
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                     self.request_redraw();
                 }
             }
             "Bookmark This Page" => {
                 self.add_bookmark();
-                self.button_hint = Some("Bookmark added".to_string());
+                self.button_hint = Some("Bookmarked".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 self.request_redraw();
             }
             _ => {}
@@ -5765,9 +6217,16 @@ impl App {
                 }
                 std::process::exit(0);
             }
+            "Quit" => {
+                if let Some(ref w) = self.window {
+                    w.request_redraw();
+                }
+                std::process::exit(0);
+            }
             "Add Bookmark" => {
                 self.add_bookmark();
-                self.button_hint = Some("Bookmark added".to_string());
+                self.button_hint = Some("Bookmarked".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 self.navigate("about:bookmarks");
             }
             "Use Current Page as Homepage" => {
@@ -6186,6 +6645,27 @@ impl ApplicationHandler for App {
                         self.request_redraw();
                     }
                 }
+                // Update menu dropdown hover state when a top-level menu is open.
+                if let Some(idx) = self.menu_active {
+                    let phys_x = position.x as f32;
+                    let phys_y = position.y as f32;
+                    let layout = Self::menu_bar_layout(scale);
+                    let (dx, dy, dw, dh) = Self::menu_dropdown_rect(scale, idx, &layout);
+                    let line_h = 24.0 * scale;
+                    let new_hover =
+                        if phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh {
+                            let rel_y = phys_y - dy - 6.0 * scale;
+                            let item_idx = (rel_y / line_h).floor() as usize;
+                            let (_, _, _, items) = layout[idx];
+                            (item_idx < items.len()).then_some(item_idx)
+                        } else {
+                            None
+                        };
+                    if self.menu_item_hover != new_hover {
+                        self.menu_item_hover = new_hover;
+                        self.request_redraw();
+                    }
+                }
                 let logical_x = position.x as f32 / scale;
                 let logical_y = position.y as f32 / scale;
 
@@ -6252,7 +6732,12 @@ impl ApplicationHandler for App {
                         && logical_y >= star_y0
                         && logical_y <= star_y0 + star_size
                     {
-                        self.button_hint = Some("Toggle bookmark".to_string());
+                        let star_hint = if self.is_bookmarked() {
+                            "Remove bookmark"
+                        } else {
+                            "Bookmark this page"
+                        };
+                        self.button_hint = Some(star_hint.to_string());
                         if let Some(w) = &self.window {
                             w.set_cursor(CursorIcon::Pointer);
                         }
@@ -6309,7 +6794,12 @@ impl ApplicationHandler for App {
                         && logical_y >= star_y0
                         && logical_y <= star_y0 + star_size
                     {
-                        self.button_hint = Some("Toggle bookmark".to_string());
+                        let star_hint = if self.is_bookmarked() {
+                            "Remove bookmark"
+                        } else {
+                            "Bookmark this page"
+                        };
+                        self.button_hint = Some(star_hint.to_string());
                         if let Some(w) = &self.window {
                             w.set_cursor(CursorIcon::Pointer);
                         }
@@ -6412,6 +6902,13 @@ impl ApplicationHandler for App {
             if Instant::now() >= until {
                 self.button_hint = None;
                 self.button_hint_until = None;
+                self.request_redraw();
+            }
+        }
+        // Expire the address bar "Copied" hint.
+        if let Some(until) = self.address_copy_hint_until {
+            if Instant::now() >= until {
+                self.address_copy_hint_until = None;
                 self.request_redraw();
             }
         }
@@ -6624,6 +7121,39 @@ pub(crate) fn draw_toolbar_rect(
     }
 }
 
+fn draw_rect_alpha(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    (r, g, b, a): (u8, u8, u8, u8),
+) {
+    let alpha = a as f32 / 255.0;
+    if alpha <= 0.0 {
+        return;
+    }
+    let base = pixmap.data().to_vec();
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let x0 = (x.max(0.0) as u32).min(width);
+    let y0 = (y.max(0.0) as u32).min(height);
+    let x1 = ((x + w) as u32).min(width);
+    let y1 = ((y + h) as u32).min(height);
+    let inv = 1.0 - alpha;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let idx = ((py * width + px) * 4) as usize;
+            let rr = (r as f32 * alpha + base[idx] as f32 * inv) as u8;
+            let gg = (g as f32 * alpha + base[idx + 1] as f32 * inv) as u8;
+            let bb = (b as f32 * alpha + base[idx + 2] as f32 * inv) as u8;
+            pixmap.data_mut()[idx] = rr;
+            pixmap.data_mut()[idx + 1] = gg;
+            pixmap.data_mut()[idx + 2] = bb;
+        }
+    }
+}
+
 fn push_rounded_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32) {
     let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
     pb.move_to(x + r, y);
@@ -6709,6 +7239,76 @@ pub(crate) fn draw_rounded_rect_stroke(
     }
 }
 
+fn draw_zoom_flash(
+    full: &mut Pixmap,
+    zoom_flash: &mut Option<(f32, Instant)>,
+    theme: &Theme,
+    chrome_height: f32,
+    scale: f32,
+    phys_width: u32,
+    phys_height: u32,
+) {
+    let (level, start) = match *zoom_flash {
+        Some(v) => v,
+        None => return,
+    };
+    if Instant::now().duration_since(start) > Duration::from_millis(1200) {
+        *zoom_flash = None;
+        return;
+    }
+    let zoom_pct = format!("{:.0}%", level * 100.0);
+    let text_w = measure_toolbar_text(&zoom_pct, scale);
+    let pad = 16.0 * scale;
+    let bar_h = 36.0 * scale;
+    let pill_radius = 6.0 * scale;
+    let bar_w = text_w + pad * 2.0;
+    let chrome_h = chrome_height * scale;
+    let mut bar_x = (phys_width as f32 - bar_w) * 0.5;
+    let mut bar_y = chrome_h + ((phys_height as f32 - chrome_h) * 0.5) - bar_h * 0.5;
+    if bar_y < chrome_h {
+        bar_y = chrome_h;
+    }
+    if bar_x < 0.0 {
+        bar_x = 0.0;
+    }
+    let bg = theme.dropdown_bg;
+    let fg = theme.chrome_fg;
+    let accent = theme.accent;
+    draw_rounded_rect(
+        full,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        pill_radius,
+        bg.0,
+        bg.1,
+        bg.2,
+    );
+    draw_rounded_rect_stroke(
+        full,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        pill_radius,
+        2.0 * scale,
+        accent.0,
+        accent.1,
+        accent.2,
+    );
+    draw_toolbar_text(
+        full,
+        bar_x + pad,
+        bar_y + bar_h * 0.68,
+        &zoom_pct,
+        fg.0,
+        fg.1,
+        fg.2,
+        scale,
+    );
+}
+
 fn draw_lock_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, r: u8, g: u8, b: u8) {
     let body_w = s * 1.1;
     let body_h = s * 0.9;
@@ -6771,23 +7371,29 @@ fn draw_lock_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, r: u8, g: u8, b
     );
 }
 
-fn draw_insecure_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32) {
-    let r = 0xdd;
-    let g = 0x66;
-    let b = 0x22;
-    draw_rounded_rect(pixmap, cx - s, cy - s, s * 2.0, s * 2.0, s * 0.35, r, g, b);
-    let bar_h = s * 0.4;
-    let bar_w = s * 1.2;
-    draw_toolbar_rect(
-        pixmap,
-        cx - bar_w * 0.5,
-        cy - bar_h * 0.5,
-        bar_w,
-        bar_h,
-        0xff,
-        0xff,
-        0xff,
-    );
+fn address_word_range(text: &str, idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let idx = idx.min(len);
+
+    let mut start = idx;
+    while start > 0 && !chars[start - 1].is_alphanumeric() {
+        start -= 1;
+    }
+    while start > 0 && chars[start - 1].is_alphanumeric() {
+        start -= 1;
+    }
+
+    let mut end = idx;
+    while end < len && chars[end].is_alphanumeric() {
+        end += 1;
+    }
+
+    if start == end {
+        (0, len)
+    } else {
+        (start, end)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6888,13 +7494,17 @@ fn draw_address_bar(
     all_selected: bool,
     address_select_start: usize,
     address_select_end: usize,
-    is_https: bool,
+    security_scheme: SecurityScheme,
     bookmarked: bool,
     scale: f32,
     theme: &Theme,
 ) {
     let pad = 6.0 * scale;
-    let icon_w = 22.0 * scale;
+    let icon_w = if matches!(security_scheme, SecurityScheme::Local) {
+        0.0
+    } else {
+        22.0 * scale
+    };
     let radius = 8.0 * scale;
 
     let border = theme.address_bar_border;
@@ -6903,7 +7513,11 @@ fn draw_address_bar(
     let (br, bg, bb) = if focused {
         (focus_border.0, focus_border.1, focus_border.2)
     } else {
-        (border.0, border.1, border.2)
+        match security_scheme {
+            SecurityScheme::Secure => theme.address_bar_secure_border,
+            SecurityScheme::Insecure => (0xdd, 0x66, 0x22),
+            SecurityScheme::Local => border,
+        }
     };
     let outer_r = radius + 1.5 * scale;
     let shadow = theme.address_bar_shadow;
@@ -6949,19 +7563,25 @@ fn draw_address_bar(
 
     let icon_cx = x + pad + icon_w / 2.0;
     let icon_cy = y + h / 2.0;
-    if is_https {
-        let lock_color = theme.accent;
-        draw_lock_icon(
-            pixmap,
-            icon_cx,
-            icon_cy,
-            6.0 * scale,
-            lock_color.0,
-            lock_color.1,
-            lock_color.2,
-        );
-    } else {
-        draw_insecure_icon(pixmap, icon_cx, icon_cy, 6.0 * scale);
+    match security_scheme {
+        SecurityScheme::Secure => {
+            let lock_color = theme.accent;
+            draw_lock_icon(
+                pixmap,
+                icon_cx,
+                icon_cy,
+                6.0 * scale,
+                lock_color.0,
+                lock_color.1,
+                lock_color.2,
+            );
+        }
+        SecurityScheme::Insecure => {
+            draw_lock_icon(pixmap, icon_cx, icon_cy, 6.0 * scale, 0xdd, 0x66, 0x22);
+        }
+        SecurityScheme::Local => {
+            // No security icon for local/about/file/chrome pages.
+        }
     }
 
     let placeholder = "Search or enter address";
@@ -7777,20 +8397,16 @@ enum MenuItem<'a> {
     Submenu(&'a str, &'a [MenuItem<'a>]),
 }
 
-const SUBMENU_THEME: &[MenuItem<'static>] = &[
-    MenuItem::Item("Light", None, false, false),
-    MenuItem::Item("Dark", None, false, false),
-    MenuItem::Item("System", None, true, false),
-];
-
 const MENU_BAR: &[MenuItem<'static>] = &[
     MenuItem::Submenu(
         "File",
         &[
             MenuItem::Item("New Tab", Some("Ctrl+T"), false, false),
             MenuItem::Item("New Window", Some("Ctrl+N"), false, false),
+            MenuItem::Item("New Window", Some("Ctrl+Shift+N"), false, false),
             MenuItem::Item("Open Location...", Some("Ctrl+L"), false, false),
             MenuItem::Item("Close Window", Some("Ctrl+W"), true, false),
+            MenuItem::Item("Quit", Some("Ctrl+Q"), false, false),
         ],
     ),
     MenuItem::Submenu(
@@ -7808,13 +8424,15 @@ const MENU_BAR: &[MenuItem<'static>] = &[
         &[
             MenuItem::Item("Reload", Some("Ctrl+R"), false, false),
             MenuItem::Item("Stop", Some("Esc"), false, false),
-            MenuItem::Item("Home", Some("Alt+Home"), false, false),
-            MenuItem::Item("Bookmarks Bar", Some("Ctrl+Shift+B"), false, true),
-            MenuItem::Submenu("Theme", SUBMENU_THEME),
-            MenuItem::Item("Toggle Theme", Some("Ctrl+Shift+T"), false, false),
+            MenuItem::Item("Home", Some("Alt+Home"), true, false),
+            MenuItem::Item("Bookmarks Bar", Some("Ctrl+Shift+B"), true, true),
+            MenuItem::Item("Light", None, false, false),
+            MenuItem::Item("Dark", None, false, false),
+            MenuItem::Item("System", None, true, false),
+            MenuItem::Item("Toggle Theme", Some("Ctrl+Shift+T"), true, false),
             MenuItem::Item("Zoom In", Some("Ctrl++"), false, false),
             MenuItem::Item("Zoom Out", Some("Ctrl+-"), false, false),
-            MenuItem::Item("Reset Zoom", Some("Ctrl+0"), false, false),
+            MenuItem::Item("Reset Zoom", Some("Ctrl+0"), true, false),
             MenuItem::Item("Full Screen", Some("F11"), true, false),
         ],
     ),

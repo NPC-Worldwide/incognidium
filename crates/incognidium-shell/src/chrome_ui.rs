@@ -203,7 +203,15 @@ pub fn draw_toolbar_button(
                 let badge_r = 4.5 * scale;
                 let badge_x = x + sz - badge_r - 2.0 * scale;
                 let badge_y = y + badge_r + 2.0 * scale;
-                draw_badge(pixmap, badge_x, badge_y, badge_r, active_downloads, scale);
+                draw_badge(
+                    pixmap,
+                    badge_x,
+                    badge_y,
+                    badge_r,
+                    active_downloads,
+                    scale,
+                    theme,
+                );
             }
         }
         ToolbarButton::Stop => {
@@ -419,9 +427,23 @@ fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: (u8, u8,
     stroke_path(pixmap, &pb, color, 2.0);
 }
 
-fn draw_badge(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, count: usize, scale: f32) {
+#[rustfmt::skip]
+fn draw_badge(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    count: usize,
+    scale: f32,
+    theme: &Theme,
+) {
     let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(0xee, 0x33, 0x33, 255));
+    paint.set_color(Color::from_rgba8(
+        theme.accent.0,
+        theme.accent.1,
+        theme.accent.2,
+        255,
+    ));
     let mut pb = PathBuilder::new();
     let steps = 20;
     for i in 0..=steps {
@@ -444,6 +466,43 @@ fn draw_badge(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, count: usize, scale
             None,
         );
     }
+    // Subtle dark border for contrast on light and dark toolbars.
+    let mut border_paint = Paint::default();
+    border_paint.set_color(Color::from_rgba8(
+        theme.toolbar_border.0,
+        theme.toolbar_border.1,
+        theme.toolbar_border.2,
+        255,
+    ));
+    let mut border_pb = PathBuilder::new();
+    let steps = 20;
+    for i in 0..=steps {
+        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+        let px = cx + r * a.cos();
+        let py = cy + r * a.sin();
+        if i == 0 {
+            border_pb.move_to(px, py);
+        } else {
+            border_pb.line_to(px, py);
+        }
+    }
+    border_pb.close();
+    if let Some(path) = border_pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &border_paint,
+            &tiny_skia::Stroke {
+                width: 1.5 * scale,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                dash: None,
+                miter_limit: 4.0,
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+
     let label = if count > 9 {
         "9+".to_string()
     } else {
@@ -573,6 +632,47 @@ fn draw_bottom_right_bevel(
     );
 }
 
+pub fn draw_scrollbar(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scroll: f32,
+    max_scroll: f32,
+    track_color: (u8, u8, u8),
+    thumb_color: (u8, u8, u8),
+    radius: f32,
+) {
+    crate::draw_rounded_rect(
+        pixmap,
+        x,
+        y,
+        w,
+        h,
+        radius,
+        track_color.0,
+        track_color.1,
+        track_color.2,
+    );
+    if max_scroll <= 0.0 {
+        return;
+    }
+    let thumb_h = (h * h / (h + max_scroll)).max(w);
+    let travel = (h - thumb_h).max(0.0);
+    let thumb_y = y + (scroll / max_scroll * travel).min(travel).max(0.0);
+    crate::draw_rounded_rect(
+        pixmap,
+        x,
+        thumb_y,
+        w,
+        thumb_h,
+        radius,
+        thumb_color.0,
+        thumb_color.1,
+        thumb_color.2,
+    );
+}
 pub fn draw_tooltip(
     pixmap: &mut Pixmap,
     cursor_x: f32,
@@ -844,6 +944,7 @@ impl DownloadManager {
         self.active_handles.retain(|(id, _)| remaining.contains(id));
     }
 
+    #[rustfmt::skip]
     pub fn start(
         &mut self,
         url: &str,
@@ -976,6 +1077,7 @@ impl DownloadManager {
         false
     }
 
+    #[rustfmt::skip]
     pub fn retry(&mut self, id: u64) -> bool {
         let idx = self.items.iter().position(|d| d.id == id);
         let Some(idx) = idx else {
@@ -1132,6 +1234,7 @@ fn unique_path(dir: &PathBuf, name: &str) -> PathBuf {
     ))
 }
 
+#[rustfmt::skip]
 pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
     let theme_css = theme.css_variables();
     let mut rows = String::new();
@@ -1145,6 +1248,7 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
 
         rows.push_str(&format!(
             r#"<li class="download">
+<div class="download-row">
 <div class="download-main">
 <div class="download-info">
 <div class="download-title">{}</div>
@@ -1155,6 +1259,7 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
 <div class="download-status">{}</div>
 </div>
 <div class="download-actions">{}</div>
+</div>
 </li>"#,
             html_escape(&d.filename),
             html_escape(&d.url),
@@ -1208,14 +1313,12 @@ li.download:last-child {{ border-bottom: none; }}
 .download-meta {{ font-size: 12px; color: var(--muted); margin-top: 6px; }}
 .download-status {{ flex-shrink: 0; }}
 .badge {{ display: inline-block; padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; }}
-.badge-downloading {{ background: var(--accent); color: #fff; }}
-.badge-completed {{ background: #2da15f; color: #fff; }}
-.badge-failed {{ background: #e53935; color: #fff; }}
-.badge-cancelled {{ background: var(--muted); color: #fff; }}
-.badge-pending {{ background: var(--border); color: var(--fg); }}
-.progress {{ width: 100%; max-width: 320px; height: 8px; background: var(--border); border-radius: 4px; margin-top: 8px; overflow: hidden; }}
-.bar {{ height: 100%; background: var(--accent); border-radius: 4px; transition: width 0.2s; }}
+.download-row {{ display: block; }}
+.progress {{ max-width: 320px; }}
+.progress-track {{ height: 10px; background: var(--border); border-radius: 5px; overflow: hidden; margin-top: 10px; max-width: 320px; }}
+.progress-bar {{ height: 100%; background: var(--accent); border-radius: 5px; transition: width 0.25s; }}
 .bar-indeterminate {{ width: 40%; animation: indeterminate 1.2s infinite linear; }}
+.progress-label {{ font-size: 12px; color: var(--muted); margin-top: 4px; }}
 @keyframes indeterminate {{ 0% {{ margin-left: -40%; }} 50% {{ margin-left: 30%; }} 100% {{ margin-left: 100%; }} }}
 .download-actions {{ display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }}
 .btn {{ display: inline-block; padding: 5px 12px; font-size: 12px; border-radius: 4px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); }}
@@ -1247,19 +1350,27 @@ li.download:last-child {{ border-bottom: none; }}
 </div>
 </body>
 </html>"#,
-        theme_css, count, clearable_count_html, rows
+        theme_css, count, clearable_count_html, rows,
     )
 }
 
+#[rustfmt::skip]
 fn status_badge(status: &DownloadStatus) -> String {
-    let (label, class) = match status {
-        DownloadStatus::Pending => ("Pending", "badge-pending"),
-        DownloadStatus::InProgress => ("Downloading", "badge-downloading"),
-        DownloadStatus::Done => ("Completed", "badge-completed"),
-        DownloadStatus::Failed(_) => ("Failed", "badge-failed"),
-        DownloadStatus::Cancelled => ("Cancelled", "badge-cancelled"),
+    let (label, style) = match status {
+        DownloadStatus::Pending => ("Pending", r#"background: var(--border); color: var(--fg);"#),
+        DownloadStatus::InProgress => ("Downloading", r#"background: var(--accent); color: #fff;"#),
+        DownloadStatus::Done => ("Completed", r#"background: var(--accent); color: #fff;"#),
+        DownloadStatus::Failed(_) => ("Failed", r#"background: #c0392b; color: #fff;"#),
+        DownloadStatus::Cancelled => (
+            "Cancelled",
+            r#"background: var(--border); color: var(--fg);"#,
+        ),
     };
-    format!(r#"<span class="badge {class}">{label}</span>"#)
+    format!(
+        r#"<span class="badge" style="{style}">{label}</span>"#,
+        style = style,
+        label = label
+    )
 }
 
 fn download_size_line(d: &Download) -> String {
@@ -1277,6 +1388,19 @@ fn download_size_line(d: &Download) -> String {
     }
 }
 
+#[rustfmt::skip]
+fn progress_status_text(d: &Download) -> String {
+    if let Some(total) = d.total_bytes {
+        if total == 0 {
+            return "0%".to_string();
+        }
+        format!("{}%", (d.bytes_received * 100) / total)
+    } else {
+        "Calculating size...".to_string()
+    }
+}
+
+#[rustfmt::skip]
 fn progress_bar(d: &Download) -> String {
     if !matches!(
         d.status,
@@ -1294,13 +1418,18 @@ fn progress_bar(d: &Download) -> String {
             }
         })
         .unwrap_or(0);
+    let label = progress_status_text(d);
     if d.total_bytes.is_some() {
         format!(
-            r#"<div class="progress"><div class="bar" style="width: {}%;"></div></div>"#,
-            pct
+            r#"<div class="progress progress-track"><div class="bar progress-bar" style="width: {pct}%;"></div></div><div class="progress-label">{label}</div>"#,
+            pct = pct,
+            label = label
         )
     } else {
-        format!(r#"<div class="progress"><div class="bar bar-indeterminate"></div></div>"#)
+        format!(
+            r#"<div class="progress progress-track"><div class="bar progress-bar bar-indeterminate"></div></div><div class="progress-label">{label}</div>"#,
+            label = label
+        )
     }
 }
 
@@ -1327,6 +1456,7 @@ fn download_speed_line(d: &Download) -> String {
     format!("{} / s{}", speed, eta)
 }
 
+#[rustfmt::skip]
 fn download_actions(idx: usize, d: &Download) -> String {
     let mut actions = Vec::new();
     match d.status {
@@ -1362,10 +1492,7 @@ fn download_actions(idx: usize, d: &Download) -> String {
             idx
         ));
     }
-    actions.join(
-        "
-",
-    )
+    actions.join("\n")
 }
 
 fn fmt_duration(seconds: f64) -> String {

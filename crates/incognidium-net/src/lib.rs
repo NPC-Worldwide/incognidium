@@ -462,7 +462,13 @@ fn fetch_file(url: &Url) -> Result<FetchResponse, String> {
     })
 }
 
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
+
+/// Return the shared user-agent string so challenge form submissions and
+/// subresource requests can match the UA used for the original fetch.
+pub fn user_agent() -> &'static str {
+    USER_AGENT
+}
 
 /// Number of fetch attempts before giving up.
 const FETCH_ATTEMPTS: usize = 3;
@@ -547,35 +553,22 @@ fn fetch_http_with_request(url: &Url, mut req: FetchRequest) -> Result<FetchResp
 
         let has_accept = req.headers.keys().any(|k| k.eq_ignore_ascii_case("accept"));
 
-        // Document-style browser headers on the first GET attempt.
-        if attempt == 0 && req.method.eq_ignore_ascii_case("GET") && !has_accept {
-            rb = rb
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                )
-                .header("Accept-Language", "en-US,en;q=0.5")
-                .header("DNT", "1")
-                .header("Connection", "keep-alive")
-                .header("Upgrade-Insecure-Requests", "1")
-                .header("Sec-Fetch-Dest", "document")
-                .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Site", "none")
-                .header("Sec-Fetch-User", "?1")
-                // Advertise a light color-scheme preference (standard UA client
-                // hint). Servers that theme server-side honor this instead of
-                // defaulting to a dark page.
-                .header("Sec-CH-Prefers-Color-Scheme", "light")
-                .header("Cache-Control", "max-age=0");
-        } else if req.method.eq_ignore_ascii_case("GET") && !has_accept {
-            // Strip some fingerprinting headers on retries; a few CDNs block
-            // requests that carry every Sec-Fetch hint but no cookie session.
+        // Document-style browser headers for GET requests.  A real browser sends
+        // these on every top-level navigation, so we match that fingerprint
+        // rather than a minimal "first request" set that can look like a bot.
+        if req.method.eq_ignore_ascii_case("GET") && !has_accept {
             rb = rb
                 .header(
                     "Accept",
                     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 )
                 .header("Accept-Language", "en-US,en;q=0.5")
+                .header("Accept-Encoding", "gzip, deflate, br")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-User", "?1")
                 .header("Cache-Control", "max-age=0");
         }
 
@@ -1025,16 +1018,32 @@ fn apply_challenge_headers(req: &mut FetchRequest) {
 ///
 /// The check is intentionally provider-agnostic. We look for the common
 /// structure of an anti-bot interstitial: a small HTML page with a form
-/// containing hidden inputs and a script that submits it automatically.
+/// containing hidden inputs and a script that submits it automatically, plus
+/// the generic markers used by Cloudflare/Turnstile-style challenges.
 pub fn looks_like_js_challenge(resp: &FetchResponse) -> bool {
     let body_lower = resp.body.to_ascii_lowercase();
-    let has_hidden_form = body_lower.contains("<form")
-        && body_lower.contains("<input")
-        && body_lower.contains("type=\"hidden\"");
-    if has_hidden_form && resp.body.len() < 80_000 {
-        // A hidden form plus an auto-submit script is the classic interstitial
-        // shape. A small 403/503 response with a hidden form is also likely an
-        // access challenge rather than real content.
+
+    // Generic challenge infrastructure markers. These are not site-specific;
+    // they are the standard identifiers used by Cloudflare and similar
+    // anti-bot interstitials.
+    let known_marker = body_lower.contains("_cf_chl_opt")
+        || body_lower.contains("cf-browser-verification")
+        || body_lower.contains("challenges.cloudflare.com")
+        || body_lower.contains("jschl_vc")
+        || body_lower.contains("jschl_answer")
+        || body_lower.contains("challenge-form")
+        || body_lower.contains("cf_captcha")
+        || body_lower.contains("turnstile");
+    if known_marker && resp.body.len() < 200_000 {
+        return true;
+    }
+
+    // Classic shape: a form with hidden inputs and an auto-submit script.
+    let has_form = body_lower.contains("<form") && body_lower.contains("<input");
+    let has_hidden_input = body_lower.contains("type=\"hidden\"")
+        || body_lower.contains("type='hidden'")
+        || body_lower.contains("type=hidden");
+    if has_form && has_hidden_input && resp.body.len() < 80_000 {
         let has_script = body_lower.contains("</script>");
         let challenge_status = resp.status == 403 || resp.status == 503;
         if has_script || challenge_status {
@@ -1269,6 +1278,30 @@ mod tests {
                 headers: HashMap::new(),
             };
             // A small 403 response with a hidden form is treated as an interstitial.
+            assert!(looks_like_js_challenge(&resp));
+        }
+
+        #[test]
+        fn detects_hidden_input_with_single_quotes() {
+            let resp = FetchResponse {
+                url: "https://example.com/protected".into(),
+                body: r#"<html><body><form method="POST"><input type='hidden' name='token' value='x'/></form><script>document.forms[0].submit();</script></body></html>"#.into(),
+                content_type: "text/html".into(),
+                status: 403,
+                headers: HashMap::new(),
+            };
+            assert!(looks_like_js_challenge(&resp));
+        }
+
+        #[test]
+        fn detects_cloudflare_challenge_markers() {
+            let resp = FetchResponse {
+                url: "https://example.com/protected".into(),
+                body: r#"<html><head><script src="/cdn-cgi/challenge-platform/h/b/scripts/turnstile.js"></script></head><body></body></html>"#.into(),
+                content_type: "text/html".into(),
+                status: 200,
+                headers: HashMap::new(),
+            };
             assert!(looks_like_js_challenge(&resp));
         }
     }
