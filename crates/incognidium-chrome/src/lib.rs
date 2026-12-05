@@ -5,6 +5,7 @@ pub mod bookmarks;
 pub mod history;
 pub mod persistence;
 pub mod settings;
+pub mod theme;
 
 // Stubs for modules to be filled later as code migrates from the shell.
 pub mod menu {
@@ -56,11 +57,15 @@ pub mod keyboard {
     }
 }
 
+pub use about::build_error_page;
 pub use about::{
     build_about_page, build_bookmarks_page, build_history_page, build_home_page, build_local_page,
-    build_settings_page, build_source_page,
+    build_settings_page, build_shortcuts_page, build_source_page,
 };
 pub use bookmarks::{load_bookmarks, save_bookmarks};
 pub use history::{load_history, save_history};
-pub use persistence::{load_user_data, save_user_data, Bookmark, HistoryEntry, Settings, UserData};
-pub use settings::{load_settings, save_settings};
+pub use persistence::{
+    load_user_data, save_user_data, Bookmark, HistoryEntry, Settings, StartupBehavior, UserData,
+};
+pub use settings::{load_settings, reset_settings_to_defaults, save_settings};
+pub use theme::{Theme, ThemeName};

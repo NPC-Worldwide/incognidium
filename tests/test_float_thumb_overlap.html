@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Wikipedia-style Thumbnail Float Fixture</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      line-height: 1.6;
+      max-width: 800px;
+      margin: 2em auto;
+      padding: 0 1em;
+    }
+    h2 { margin-top: 2em; }
+
+    /* Float thumbnail block */
+    .thumb {
+      border: 1px solid #ccc;
+      background: #f8f8f8;
+      padding: 4px;
+      margin: 0 0 1em 1em;
+      width: 180px;
+    }
+    .thumb.left {
+      float: left;
+      margin: 0 1em 1em 0;
+    }
+    .thumb.right {
+      float: right;
+      margin: 0 0 1em 1em;
+    }
+    .thumb img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #6c7ae0;
+    }
+    .thumb .caption {
+      display: block;
+      font-size: 0.85em;
+      color: #333;
+      padding: 4px 2px 2px;
+    }
+
+    /* Reference color to make overlap obvious */
+    ul {
+      background: rgba(255, 200, 200, 0.4);
+      padding-left: 1.5em;
+    }
+    p {
+      background: rgba(200, 255, 200, 0.4);
+    }
+    /* Section wrappers for visual comparison */
+    .section { padding: 1em; margin: 1em 0; border-radius: 4px; }
+    .right-section { background: rgba(230, 240, 255, 0.6); }
+    .left-section { background: rgba(255, 240, 230, 0.6); }
+  </style>
+</head>
+<body>
+  <h1>Thumbnail Float Fixture</h1>
+
+  <div class="section right-section">
+  <h2>Right-floated thumbnail</h2>
+  <div class="thumb right">
+    <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='120'%3E%3Crect width='180' height='120' fill='%236c7ae0'/%3E%3Ctext x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='16'%3EImage%3C/text%3E%3C/svg%3E" alt="Sample image">
+    <span class="caption">This caption must sit below the image as a block.</span>
+  </div>
+  <p>
+    Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.
+  </p>
+  <ul>
+    <li>First bullet point should flow beside the floated thumbnail, not behind it.</li>
+    <li>Second bullet point continues in the inline flow around the float.</li>
+    <li>Third bullet point should wrap naturally once it clears the float.</li>
+    <li>Fourth bullet point and additional text must remain readable and unobscured.</li>
+  </ul>
+  <p>
+    Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.
+  </p>
+
+  </div>
+
+  <div class="section left-section">
+  <h2>Left-floated thumbnail</h2>
+  <div class="thumb left">
+    <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='120'%3E%3Crect width='180' height='120' fill='%23e07a6c'/%3E%3Ctext x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='16'%3EImage%3C/text%3E%3C/svg%3E" alt="Sample image">
+    <span class="caption">This caption must also sit below the image as a block.</span>
+  </div>
+  <p>
+    Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo.
+  </p>
+  <ul>
+    <li>First bullet point should appear to the right of the left-floated thumbnail.</li>
+    <li>Second bullet point continues wrapping around the float block.</li>
+    <li>Third bullet point should remain clear of the image and caption area.</li>
+    <li>Fourth bullet point and following text must not overlap the float.</li>
+  </ul>
+  <p>
+    Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.
+  </p>
+  </div>
+</body>
+</html>

@@ -1,0 +1,49 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: read_lines
+description: |
+  Read a specific range of lines from a text file. Useful for inspecting
+  large source files without loading the whole file into context.
+inputs:
+- file_path
+- start_line
+- end_line
+steps:
+- name: read_lines
+  engine: python
+  code: |
+      import os
+
+      file_path = os.path.expanduser({{ file_path | tojson }})
+      start_line = int({{ start_line | tojson }})
+      end_line = int({{ end_line | tojson }})
+
+      if not os.path.exists(file_path):
+          output = f"Error: File not found at {file_path}"
+      elif os.path.isdir(file_path):
+          output = f"Error: {file_path} is a directory"
+      else:
+          try:
+              with open(file_path, 'r', encoding='utf-8') as f:
+                  all_lines = f.readlines()
+              total = len(all_lines)
+              start = max(1, start_line)
+              end = min(total, end_line)
+              if start > total:
+                  output = f"File has {total} lines; requested start {start_line} is beyond end."
+              elif start > end:
+                  output = f"Invalid range: start_line ({start_line}) > end_line ({end_line})."
+              else:
+                  selected = all_lines[start - 1:end]
+                  content = "".join(selected)
+                  output = f"File: {file_path} (lines {start}-{end} of {total})\n\n{content}"
+          except UnicodeDecodeError as e:
+              output = f"Error: file does not appear to be text: {file_path} ({e})"
+          except Exception as e:
+              output = f"Error reading file {file_path}: {str(e)}"
+
+      try:
+          context['output'] = output
+      except NameError:
+          pass

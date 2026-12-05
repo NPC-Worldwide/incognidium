@@ -461,7 +461,7 @@ pub fn execute_scripts_on_doc(
             std::path::PathBuf::from(format!("/tmp/incognidium_dump_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dump_dir);
         let _ = std::env::set_var("INCOGNIDIUM_DUMP_DIR", dump_dir.as_os_str());
-        let html = v8_dom::serialize_document_to_html(&doc);
+        let html = serialize_document_to_html(&doc);
         let html_path = dump_dir.join("initial.html");
         let _ = std::fs::write(&html_path, html);
         for (i, script) in scripts.iter().enumerate() {
@@ -516,6 +516,17 @@ pub fn execute_scripts_on_doc(
     expand_partial_elements(&mut doc, base_url);
     preprocess_document(&mut doc, base_url);
     doc
+}
+
+/// Serialize a document to HTML for debugging.
+#[cfg(feature = "v8-engine")]
+fn serialize_document_to_html(doc: &incognidium_dom::Document) -> String {
+    crate::v8_dom::serialize_document_to_html(doc)
+}
+
+#[cfg(not(feature = "v8-engine"))]
+fn serialize_document_to_html(_doc: &incognidium_dom::Document) -> String {
+    String::new()
 }
 
 /// Expand lazy-loader elements into real, executable scripts.
@@ -1327,6 +1338,94 @@ pub fn strip_dark_mode_media_queries(css: &str) -> String {
     final_out
 }
 
+/// Rewrite `prefers-color-scheme` media queries so the page renders with the
+/// requested palette.
+///
+/// The headless renderer does not report a real color-scheme preference, so
+/// pages that ship separate light/dark styles can end up matching both or the
+/// wrong one. This pass forces every `prefers-color-scheme` query to match the
+/// chosen scheme (`light` or `dark`) and strips any block whose prelude
+/// requests the opposite scheme.
+pub fn adjust_color_scheme_media_queries(css: &str, scheme: &str) -> String {
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "light" && scheme != "dark" {
+        return css.to_string();
+    }
+
+    let mut out = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let Some(at_pos) = css[i..].find("@media") else {
+            out.push_str(&css[i..]);
+            break;
+        };
+        let at_pos = i + at_pos;
+        out.push_str(&css[i..at_pos]);
+
+        let after_at = at_pos + 6;
+        let Some(open_pos) = css[after_at..].find('{') else {
+            // Malformed: keep the rest as-is.
+            out.push_str(&css[at_pos..]);
+            break;
+        };
+        let open_pos = after_at + open_pos;
+        let prelude = &css[after_at..open_pos];
+        let lower_prelude = prelude.to_ascii_lowercase();
+
+        if lower_prelude.contains("prefers-color-scheme") {
+            let requested = scheme == "dark";
+            let has_dark = lower_prelude.contains("dark");
+            let has_light = lower_prelude.contains("light");
+
+            if has_dark == requested && has_light != requested {
+                // Already matches the requested scheme; leave the block intact.
+                out.push_str(&css[at_pos..=open_pos]);
+                i = open_pos + 1;
+            } else if has_dark != requested && has_light == requested {
+                // Opposite scheme: skip the entire block.
+                let mut depth = 1usize;
+                let mut j = open_pos + 1;
+                while j < len && depth > 0 {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+            } else {
+                // Ambiguous or generic query: rewrite the first dark/light token
+                // to the requested scheme so it matches, then keep the block.
+                let rewritten = if let Some(idx) = lower_prelude.find("dark") {
+                    let mut p = prelude.to_string();
+                    p.replace_range(idx..idx + 4, &scheme);
+                    p
+                } else if let Some(idx) = lower_prelude.find("light") {
+                    let mut p = prelude.to_string();
+                    p.replace_range(idx..idx + 5, &scheme);
+                    p
+                } else {
+                    prelude.to_string()
+                };
+                out.push_str("@media ");
+                out.push_str(&rewritten);
+                out.push('{');
+                i = open_pos + 1;
+            }
+        } else {
+            // Not a color-scheme media query; keep it as-is.
+            out.push_str(&css[at_pos..=open_pos]);
+            i = open_pos + 1;
+        }
+    }
+
+    out
+}
+
 /// Check whether a node or any of its descendants contributes visible content.
 ///
 /// Used by the placeholder trimmers to decide whether an element that looks
@@ -1912,10 +2011,12 @@ pub fn strip_svg_metadata_text(doc: &mut Document) {
     );
 }
 
-/// Fix Next.js `data-nimg="fill"` images that are hidden by CSS classes
-/// (e.g. `._1ismqjf{display:none}`) because the JS that toggles visibility
-/// never runs in the headless renderer.
-pub fn fix_nextjs_fill_images(doc: &mut Document) {
+/// Fix images using the `data-nimg="fill"` layout pattern that are hidden by
+/// CSS classes because the JS that toggles visibility never runs in the
+/// headless renderer. The attribute is used by some client-side frameworks to
+/// make an image fill its container; without scripting we force it visible so
+/// it still renders.
+pub fn fix_nimg_fill_images(doc: &mut Document) {
     let mut fixed = 0usize;
     for id in 0..doc.nodes.len() {
         if let NodeData::Element(el) = &doc.nodes[id].data {
@@ -1965,7 +2066,7 @@ pub fn fix_nextjs_fill_images(doc: &mut Document) {
         }
     }
     if fixed > 0 {
-        eprintln!("Fixed {} Next.js data-nimg='fill' image(s)", fixed);
+        eprintln!("Fixed {} data-nimg='fill' image(s)", fixed);
     }
 }
 
@@ -2114,6 +2215,7 @@ pub fn preprocess_document(doc: &mut Document, _base_url: &str) {
     strip_lazy_image_skeletons(doc);
     strip_inline_bg_placeholders(doc);
     promote_lazy_image_sources(doc);
+    fix_nimg_fill_images(doc);
 
     // Deduplicate accessibility text that is exposed twice (e.g. an image alt
     // that is also rendered as a visible caption, or SVG metadata that browsers
