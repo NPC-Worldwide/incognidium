@@ -1,0 +1,408 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_bookmark_bar_folders
+description: |
+  Group bookmarks on the bookmark bar by folder. Each folder becomes a single
+  pill that opens the bookmarks page filtered to that folder; uncategorized
+  bookmarks stay as individual pills.
+inputs: []
+steps:
+  - name: edit_about_rs
+    engine: python
+    code: |
+      import os
+      import re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "about.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "about:bookmarks?folder=" in src:
+          print("Bookmark bar folder links already present; skipping about.rs edits.")
+      else:
+          # 1. Parse the folder query parameter in build_local_page.
+          old_call = "\n".join([
+              '        let banner = if params.iter().any(|p| *p == "saved=1") {',
+              '            Some("Bookmark updated.")',
+              '        } else {',
+              '            None',
+              '        };',
+              '        return Some(build_bookmarks_page(',
+              '            &user_data.bookmarks,',
+              '            &theme,',
+              '            edit_url.as_deref(),',
+              '            banner,',
+              '        ));',
+          ])
+          new_call = "\n".join([
+              '        let banner = if params.iter().any(|p| *p == "saved=1") {',
+              '            Some("Bookmark updated.")',
+              '        } else {',
+              '            None',
+              '        };',
+              '        let folder = params.iter().find_map(|p| {',
+              '            let mut it = p.splitn(2, \'=\');',
+              '            if it.next() == Some("folder") {',
+              '                it.next()',
+              '                    .and_then(|v| urlencoding::decode(v).ok())',
+              '                    .map(|s| s.into_owned())',
+              '            } else {',
+              '                None',
+              '            }',
+              '        });',
+              '        return Some(build_bookmarks_page(',
+              '            &user_data.bookmarks,',
+              '            &theme,',
+              '            edit_url.as_deref(),',
+              '            banner,',
+              '            folder.as_deref(),',
+              '        ));',
+          ])
+          if old_call not in src:
+              print("build_bookmarks_page call anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_call, new_call, 1)
+
+          # 2. Add folder parameter to build_bookmarks_page signature.
+          old_sig = "\n".join([
+              "pub fn build_bookmarks_page(",
+              "    bookmarks: &[Bookmark],",
+              "    theme: &Theme,",
+              "    edit_url: Option<&str>,",
+              "    banner: Option<&str>,",
+              ") -> String {",
+          ])
+          new_sig = "\n".join([
+              "pub fn build_bookmarks_page(",
+              "    bookmarks: &[Bookmark],",
+              "    theme: &Theme,",
+              "    edit_url: Option<&str>,",
+              "    banner: Option<&str>,",
+              "    folder: Option<&str>,",
+              ") -> String {",
+          ])
+          if old_sig not in src:
+              print("build_bookmarks_page signature anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_sig, new_sig, 1)
+
+          # 3. Mark the requested folder option as selected.
+          old_options = "\n".join([
+              "                .iter()",
+              "                .map(|f| {",
+              "                    format!(",
+              '                        r#"<option value="{}">{}</option>"#,',
+              "                        html_escape(f),",
+              "                        html_escape(f)",
+              "                    )",
+              "                })",
+              "                .collect::<String>();",
+          ])
+          new_options = "\n".join([
+              "                .iter()",
+              "                .map(|f| {",
+              "                    let selected = folder == Some(*f);",
+              "                    format!(",
+              '                        r#"<option value="{}"{}>{}</option>"#,',
+              "                        html_escape(f),",
+              '                        if selected { " selected" } else { "" },',
+              "                        html_escape(f)",
+              "                    )",
+              "                })",
+              "                .collect::<String>();",
+          ])
+          if old_options not in src:
+              print("Folder options anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_options, new_options, 1)
+
+          # 4. Apply the folder filter on load when a folder is pre-selected.
+          old_js_end = "\n".join([
+              "  input.addEventListener('input', filter);",
+              "  if (select) select.addEventListener('change', filter);",
+              "}})();",
+          ])
+          new_js_end = "\n".join([
+              "  input.addEventListener('input', filter);",
+              "  if (select) select.addEventListener('change', filter);",
+              "  if (select && select.value) filter();",
+              "}})();",
+          ])
+          if old_js_end not in src:
+              print("Bookmarks filter script end anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_js_end, new_js_end, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("about.rs updated for bookmark bar folder links")
+
+  - name: edit_main_rs
+    engine: python
+    code: |
+      import os
+      import re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-shell", "src", "main.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "struct BbGroup" in src:
+          print("Bookmark bar folder groups already present; skipping main.rs edits.")
+      else:
+          # Replace the bookmark bar loop with a group-aware version.
+          old_loop = "\n".join([
+              "            for (i, b) in self.bookmarks.iter().enumerate() {",
+              "                let title = if b.title.is_empty() { &b.url } else { &b.title };",
+              "                let mut display = title.to_string();",
+              "                while !display.is_empty()",
+              "                    && measure_toolbar_text(&format!(\"{}…\", display), text_scale) > max_text_w",
+              "                {",
+              "                    display.pop();",
+              "                }",
+              "                if display.len() < title.len() {",
+              "                    display.push('…');",
+              "                }",
+              "                let text_w = measure_toolbar_text(&display, text_scale);",
+              "                let pill_w = (text_w + pad_x * 2.0).max(item_h);",
+              "",
+              "                // Reserve space for the overflow button whenever there are",
+              "                // bookmarks remaining after this one.",
+              "                let reserve = if i + 1 < self.bookmarks.len() {",
+              "                    overflow_btn_w + gap",
+              "                } else {",
+              "                    0.0",
+              "                };",
+              "",
+              "                if bx + pill_w + reserve > right_edge {",
+              "                    // Not enough room: collect this bookmark and the rest into overflow.",
+              "                    for ob in self.bookmarks.iter().skip(i) {",
+              "                        let ob_title = if ob.title.is_empty() {",
+              "                            &ob.url",
+              "                        } else {",
+              "                            &ob.title",
+              "                        };",
+              "                        overflow_items.push((ob_title.to_string(), ob.url.clone()));",
+              "                    }",
+              "                    break;",
+              "                }",
+              "",
+              "                let hovered = phys_cursor_x >= bx",
+              "                    && phys_cursor_x <= bx + pill_w",
+              "                    && phys_cursor_y >= by",
+              "                    && phys_cursor_y <= by + item_h;",
+              "                let bg = if hovered {",
+              "                    self.theme.button_hover",
+              "                } else {",
+              "                    toolbar_bg",
+              "                };",
+              "                let fg = self.theme.chrome_fg;",
+              "                draw_rounded_rect(",
+              "                    &mut full,",
+              "                    bx,",
+              "                    by,",
+              "                    pill_w,",
+              "                    item_h,",
+              "                    pill_radius,",
+              "                    bg.0,",
+              "                    bg.1,",
+              "                    bg.2,",
+              "                );",
+              "                draw_toolbar_text(",
+              "                    &mut full,",
+              "                    bx + pad_x,",
+              "                    by + item_h * 0.68,",
+              "                    &display,",
+              "                    fg.0,",
+              "                    fg.1,",
+              "                    fg.2,",
+              "                    text_scale,",
+              "                );",
+              "                bookmark_hit_rects.push((b.url.clone(), bx, by, pill_w, item_h));",
+              "                bx += pill_w + gap;",
+              "            }",
+          ])
+          new_loop = "\n".join([
+              "            // Group bookmarks by folder so each folder occupies a single pill.",
+              "            #[derive(Clone)]",
+              "            struct BbGroup<'a> {",
+              "                folder: Option<&'a str>,",
+              "                bookmarks: Vec<&'a Bookmark>,",
+              "                first_idx: usize,",
+              "            }",
+              "            let mut groups: Vec<BbGroup> = Vec::new();",
+              "            for (idx, b) in self.bookmarks.iter().enumerate() {",
+              "                if let Some(ref f) = b.folder {",
+              "                    let folder = f.trim();",
+              "                    if !folder.is_empty() {",
+              "                        if let Some(g) = groups.iter_mut().find(|g| g.folder == Some(folder)) {",
+              "                            g.bookmarks.push(b);",
+              "                            continue;",
+              "                        }",
+              "                        groups.push(BbGroup {",
+              "                            folder: Some(folder),",
+              "                            bookmarks: vec![b],",
+              "                            first_idx: idx,",
+              "                        });",
+              "                        continue;",
+              "                    }",
+              "                }",
+              "                groups.push(BbGroup {",
+              "                    folder: None,",
+              "                    bookmarks: vec![b],",
+              "                    first_idx: idx,",
+              "                });",
+              "            }",
+              "",
+              "            for (i, group) in groups.iter().enumerate() {",
+              "                let title = if let Some(folder) = group.folder {",
+              "                    folder.to_string()",
+              "                } else {",
+              "                    let b = group.bookmarks[0];",
+              "                    if b.title.is_empty() {",
+              "                        b.url.clone()",
+              "                    } else {",
+              "                        b.title.clone()",
+              "                    }",
+              "                };",
+              "                let mut display = title.to_string();",
+              "                while !display.is_empty()",
+              "                    && measure_toolbar_text(&format!(\"{}…\", display), text_scale) > max_text_w",
+              "                {",
+              "                    display.pop();",
+              "                }",
+              "                if display.len() < title.len() {",
+              "                    display.push('…');",
+              "                }",
+              "                let text_w = measure_toolbar_text(&display, text_scale);",
+              "                let pill_w = (text_w + pad_x * 2.0).max(item_h);",
+              "",
+              "                // Reserve space for the overflow button whenever there are",
+              "                // groups remaining after this one.",
+              "                let reserve = if i + 1 < groups.len() {",
+              "                    overflow_btn_w + gap",
+              "                } else {",
+              "                    0.0",
+              "                };",
+              "",
+              "                if bx + pill_w + reserve > right_edge {",
+              "                    // Not enough room: collect the bookmarks from this group onward.",
+              "                    for ob in self.bookmarks.iter().skip(group.first_idx) {",
+              "                        let ob_title = if ob.title.is_empty() {",
+              "                            &ob.url",
+              "                        } else {",
+              "                            &ob.title",
+              "                        };",
+              "                        overflow_items.push((ob_title.to_string(), ob.url.clone()));",
+              "                    }",
+              "                    break;",
+              "                }",
+              "",
+              "                let hovered = phys_cursor_x >= bx",
+              "                    && phys_cursor_x <= bx + pill_w",
+              "                    && phys_cursor_y >= by",
+              "                    && phys_cursor_y <= by + item_h;",
+              "                let bg = if hovered {",
+              "                    self.theme.button_hover",
+              "                } else {",
+              "                    toolbar_bg",
+              "                };",
+              "                let fg = self.theme.chrome_fg;",
+              "                draw_rounded_rect(",
+              "                    &mut full,",
+              "                    bx,",
+              "                    by,",
+              "                    pill_w,",
+              "                    item_h,",
+              "                    pill_radius,",
+              "                    bg.0,",
+              "                    bg.1,",
+              "                    bg.2,",
+              "                );",
+              "                draw_toolbar_text(",
+              "                    &mut full,",
+              "                    bx + pad_x,",
+              "                    by + item_h * 0.68,",
+              "                    &display,",
+              "                    fg.0,",
+              "                    fg.1,",
+              "                    fg.2,",
+              "                    text_scale,",
+              "                );",
+              "                let url = if let Some(folder) = group.folder {",
+              '                    format!("about:bookmarks?folder={}", urlencoding::encode(folder))',
+              "                } else {",
+              "                    group.bookmarks[0].url.clone()",
+              "                };",
+              "                bookmark_hit_rects.push((url, bx, by, pill_w, item_h));",
+              "                bx += pill_w + gap;",
+              "            }",
+          ])
+          if old_loop not in src:
+              print("Bookmark bar loop anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_loop, new_loop, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("main.rs updated for bookmark bar folder groups")
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "The bookmark bar now groups bookmarks by folder into single pills. Clicking a folder opens about:bookmarks?folder=NAME with the folder filter pre-selected. Uncategorized bookmarks remain individual pills. Verified with fmt, check, build, and targeted crate tests."

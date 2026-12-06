@@ -1,0 +1,341 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_bookmark_folders
+description: |
+  Add optional folder support to bookmarks so users can organize them into groups.
+inputs: []
+steps:
+  - name: edit_persistence
+    engine: python
+    code: |
+      import os
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "persistence.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "pub folder: Option<String>" in src:
+          print("Bookmark folder field already present; skipping persistence edits.")
+      else:
+          old_struct = "\n".join([
+              "pub struct Bookmark {",
+              "    pub url: String,",
+              "    pub title: String,",
+              "    #[serde(default)]",
+              "    pub created_at: u64,",
+              "}",
+          ])
+          new_struct = "\n".join([
+              "pub struct Bookmark {",
+              "    pub url: String,",
+              "    pub title: String,",
+              "    #[serde(default)]",
+              "    pub created_at: u64,",
+              "    #[serde(default)]",
+              "    pub folder: Option<String>,",
+              "}",
+          ])
+          if old_struct not in src:
+              print("Bookmark struct not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_struct, new_struct, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("persistence.rs updated for bookmark folders")
+
+  - name: edit_bookmarks_page
+    engine: python
+    code: |
+      import os
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "about.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "folder-input" in src:
+          print("Bookmarks page folder UI already present; skipping about.rs edits.")
+      else:
+          # 1. Add folder input to the edit form.
+          old_form = "\n".join([
+              '<div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>',
+              '<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>',
+          ])
+          new_form = "\n".join([
+              '<div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>',
+              '<div class="form-row"><label for="edit-folder">Folder</label><input type="text" id="edit-folder" class="folder-input" name="new_folder" value="{escaped_folder}" placeholder="e.g. Work" /></div>',
+              '<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>',
+          ])
+          if old_form not in src:
+              print("Bookmark edit form not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_form, new_form, 1)
+
+          # 2. Add folder label placeholder to the display row.
+          old_row = '<li class="bookmark"><a href="{url}">{title}</a><span class="url">{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>'
+          new_row = '<li class="bookmark"><a href="{url}">{title}</a><span class="url">{folder_label}{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>'
+          if old_row not in src:
+              print("Bookmark row template not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_row, new_row, 1)
+
+          # 3. Update the mapping closure to compute folder values.
+          old_closure = "\n".join([
+              "    let rows: String = bookmarks",
+              "        .iter()",
+              "        .rev()",
+              "        .map(|b| {",
+              "            let title = html_escape(&b.title);",
+              "            let url = html_escape(&b.url);",
+              "            let delete_url = format!(\"about:bookmarks?delete={}\", urlencoding::encode(&b.url));",
+              "            let edit_url_param = format!(\"about:bookmarks?edit={}\", urlencoding::encode(&b.url));",
+              "            if edit_url_str == b.url {",
+          ])
+          new_closure = "\n".join([
+              "    let rows: String = bookmarks",
+              "        .iter()",
+              "        .rev()",
+              "        .map(|b| {",
+              "            let title = html_escape(&b.title);",
+              "            let url = html_escape(&b.url);",
+              "            let folder = b.folder.as_deref().unwrap_or(\"\").trim();",
+              "            let escaped_folder = html_escape(folder);",
+              '            let folder_label = if folder.is_empty() {',
+              "                String::new()",
+              '            } else {',
+              '                format!(r#"<span class="folder">{}</span> · "#, escaped_folder)',
+              "            };",
+              "            let delete_url = format!(\"about:bookmarks?delete={}\", urlencoding::encode(&b.url));",
+              "            let edit_url_param = format!(\"about:bookmarks?edit={}\", urlencoding::encode(&b.url));",
+              "            if edit_url_str == b.url {",
+          ])
+          if old_closure not in src:
+              print("Bookmark closure not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_closure, new_closure, 1)
+
+          # 4. Pass escaped_folder into the edit form format call.
+          old_edit_fmt = '                return format!(\n                    r#"<li class="bookmark editing">\n<form method="GET" action="about:bookmarks">\n<input type="hidden" name="save" value="1" />\n<input type="hidden" name="old_url" value="{escaped_old_url}" />\n<div class="form-row"><label for="edit-title">Title</label><input type="text" id="edit-title" name="new_title" value="{escaped_title}" autofocus /></div>\n<div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>\n<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>\n</form>\n</li>"#,\n                );'
+          new_edit_fmt = '                return format!(\n                    r#"<li class="bookmark editing">\n<form method="GET" action="about:bookmarks">\n<input type="hidden" name="save" value="1" />\n<input type="hidden" name="old_url" value="{escaped_old_url}" />\n<div class="form-row"><label for="edit-title">Title</label><input type="text" id="edit-title" name="new_title" value="{escaped_title}" autofocus /></div>\n<div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>\n<div class="form-row"><label for="edit-folder">Folder</label><input type="text" id="edit-folder" class="folder-input" name="new_folder" value="{escaped_folder}" placeholder="e.g. Work" /></div>\n<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>\n</form>\n</li>"#,\n                    escaped_folder = escaped_folder,\n                );'
+          if old_edit_fmt not in src:
+              print("Bookmark edit format call not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_edit_fmt, new_edit_fmt, 1)
+
+          # 5. Add folder CSS style.
+          old_style = ".edit, .delete { font-size: 12px; color: var(--muted); }"
+          new_style = "\n".join([
+              ".edit, .delete { font-size: 12px; color: var(--muted); }",
+              ".folder { display: inline-block; padding: 1px 6px; background: var(--border); border-radius: 4px; font-size: 11px; color: var(--fg); }",
+          ])
+          if old_style not in src:
+              print("Bookmark CSS block not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_style, new_style, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("about.rs updated for bookmark folders")
+
+  - name: edit_main_rs
+    engine: python
+    code: |
+      import os, re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-shell", "src", "main.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      # 1. Update save_bookmarks action to handle new_folder.
+      save_action_done = re.search(
+          r'if let \(Some\(old_url\), Some\(new_url\), Some\(new_title\)\)[\s\S]{0,240}let new_folder = params',
+          src,
+      ) is not None
+      if not save_action_done:
+          old_save = "\n".join([
+              '                if params.get("save").map(|s| s == "1").unwrap_or(false) {',
+              '                    if let (Some(old_url), Some(new_url), Some(new_title)) = (',
+              '                        params.get("old_url"),',
+              '                        params.get("new_url"),',
+              '                        params.get("new_title"),',
+              "                    ) {",
+          ])
+          new_save = "\n".join([
+              '                if params.get("save").map(|s| s == "1").unwrap_or(false) {',
+              '                    if let (Some(old_url), Some(new_url), Some(new_title)) = (',
+              '                        params.get("old_url"),',
+              '                        params.get("new_url"),',
+              '                        params.get("new_title"),',
+              "                    ) {",
+              '                        let new_folder = params.get("new_folder").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());',
+          ])
+          if old_save in src:
+              src = src.replace(old_save, new_save, 1)
+              print("save action updated")
+          else:
+              print("save action anchor not found")
+
+      old_assign = "\n".join([
+          "                            if let Some(idx) = self.bookmarks.iter().position(|b| b.url == *old_url)",
+          "                            {",
+          "                                self.bookmarks[idx].url = new_url.to_string();",
+          "                                self.bookmarks[idx].title = new_title.to_string();",
+          "                                if let Err(e) = save_bookmarks(&self.bookmarks) {",
+      ])
+      new_assign = "\n".join([
+          "                            if let Some(idx) = self.bookmarks.iter().position(|b| b.url == *old_url)",
+          "                            {",
+          "                                self.bookmarks[idx].url = new_url.to_string();",
+          "                                self.bookmarks[idx].title = new_title.to_string();",
+          "                                self.bookmarks[idx].folder = new_folder;",
+          "                                if let Err(e) = save_bookmarks(&self.bookmarks) {",
+      ])
+      if old_assign in src:
+          src = src.replace(old_assign, new_assign, 1)
+          print("assignment updated")
+
+      # 2. Update add_bookmark_with_url to include folder field.
+      old_add = "\n".join([
+          "    fn add_bookmark_with_url(&mut self, url: &str, title: &str) {",
+          "        let trimmed = title.trim();",
+          "        let display_title = if trimmed.is_empty() { url } else { trimmed };",
+          "        let created = std::time::SystemTime::now()",
+          "            .duration_since(std::time::UNIX_EPOCH)",
+          "            .map(|d| d.as_secs())",
+          "            .unwrap_or(0);",
+          "        let entry = Bookmark {",
+          "            title: display_title.to_string(),",
+          "            url: url.to_string(),",
+          "            created_at: created,",
+          "        };",
+      ])
+      new_add = "\n".join([
+          "    fn add_bookmark_with_url(&mut self, url: &str, title: &str) {",
+          "        let trimmed = title.trim();",
+          "        let display_title = if trimmed.is_empty() { url } else { trimmed };",
+          "        let created = std::time::SystemTime::now()",
+          "            .duration_since(std::time::UNIX_EPOCH)",
+          "            .map(|d| d.as_secs())",
+          "            .unwrap_or(0);",
+          "        let entry = Bookmark {",
+          "            title: display_title.to_string(),",
+          "            url: url.to_string(),",
+          "            created_at: created,",
+          "            folder: None,",
+          "        };",
+      ])
+      if old_add in src:
+          src = src.replace(old_add, new_add, 1)
+          print("add_bookmark_with_url updated")
+
+      # 3. Update toggle_bookmark Bookmark construction.
+      old_toggle = "\n".join([
+          "            self.bookmarks.push(Bookmark {",
+          "                title,",
+          "                url,",
+          "                created_at: created,",
+          "            });",
+      ])
+      new_toggle = "\n".join([
+          "            self.bookmarks.push(Bookmark {",
+          "                title,",
+          "                url,",
+          "                created_at: created,",
+          "                folder: None,",
+          "            });",
+      ])
+      if old_toggle in src:
+          src = src.replace(old_toggle, new_toggle, 1)
+          print("toggle_bookmark updated")
+
+      # 4. Update add_bookmark Bookmark construction.
+      old_add2 = "\n".join([
+          "        let entry = Bookmark {",
+          "            title,",
+          "            url,",
+          "            created_at: created,",
+          "        };",
+      ])
+      new_add2 = "\n".join([
+          "        let entry = Bookmark {",
+          "            title,",
+          "            url,",
+          "            created_at: created,",
+          "            folder: None,",
+          "        };",
+      ])
+      if old_add2 in src:
+          src = src.replace(old_add2, new_add2, 1)
+          print("add_bookmark updated")
+
+      # 5. Drop unused sanitize_filename import leftover from Save Page As jinx.
+      old_import = "use chrome_ui::{\n    draw_chevron, draw_scrollbar, draw_selection_highlight, DownloadManager, TextSelection,\n    ToolbarButton, BTN_BACK_X, BTN_SETTINGS_X, downloads_dir, pick_filename,\n    sanitize_filename, unique_path,\n};"
+      new_import = "use chrome_ui::{\n    draw_chevron, draw_scrollbar, draw_selection_highlight, DownloadManager, TextSelection,\n    ToolbarButton, BTN_BACK_X, BTN_SETTINGS_X, downloads_dir, pick_filename,\n    unique_path,\n};"
+      if old_import in src:
+          src = src.replace(old_import, new_import, 1)
+          print("unused import removed")
+
+      with open(path, "w") as f:
+          f.write(src)
+      print("main.rs updated for bookmark folders")
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "Bookmarks now support optional folders. Users can set a folder when editing a bookmark; the bookmarks page displays the folder as a label. Verified with fmt, check, build, and targeted crate tests."

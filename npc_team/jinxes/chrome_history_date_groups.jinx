@@ -1,0 +1,227 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_history_date_groups
+description: |
+  Group the history page into date sections (Today, Yesterday, Last 7 days, Last 30 days, Older) with filter-aware headers.
+inputs: []
+steps:
+  - name: edit_about_rs
+    engine: python
+    code: |
+      import os
+      import re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "about.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      # Helper to escape literal braces for content inside Rust format! raw strings.
+      brace_open = "{" * 2
+      brace_close = "}" * 2
+
+      def escape_braces(s):
+          return s.replace("{", brace_open).replace("}", brace_close)
+
+      if "history-section" in src:
+          print("History date groups already present; skipping about.rs edits.")
+      else:
+          # 1. Add history_section_label helper before format_history_timestamp.
+          old_helper = "fn format_history_timestamp(now_secs: u64, visited_at: u64) -> String {"
+          new_helper = "\n".join([
+              "fn history_section_label(now_days: i64, then_days: i64) -> &'static str {",
+              "    let diff = now_days - then_days;",
+              "    if diff == 0 {",
+              '        "Today"',
+              "    } else if diff == 1 {",
+              '        "Yesterday"',
+              "    } else if diff <= 7 {",
+              '        "Last 7 days"',
+              "    } else if diff <= 30 {",
+              '        "Last 30 days"',
+              "    } else {",
+              '        "Older"',
+              "    }",
+              "}",
+              "",
+              "fn format_history_timestamp(now_secs: u64, visited_at: u64) -> String {",
+          ])
+          if old_helper not in src:
+              print("format_history_timestamp anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_helper, new_helper, 1)
+
+          # 2. Replace the rows iterator with a loop that emits section headers.
+          old_rows = "\n".join([
+              "    let rows: String = history",
+              "        .iter()",
+              "        .rev()",
+              "        .enumerate()",
+              "        .map(|(idx, e)| {",
+              "            let url = html_escape(&e.url);",
+              "            let title = html_escape(&e.title);",
+              "            let when = format_history_timestamp(now, e.visited_at);",
+              '            format!(',
+              '                r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,',
+              "            )",
+              "        })",
+              "        .collect();",
+          ])
+          new_rows = "\n".join([
+              "    let now_days = (now / 86400) as i64;",
+              '    let mut rows = String::new();',
+              "    let mut current_section: Option<&'static str> = None;",
+              "    for (idx, e) in history.iter().rev().enumerate() {",
+              "        let then_days = (e.visited_at / 86400) as i64;",
+              "        let section = history_section_label(now_days, then_days);",
+              "        if current_section != Some(section) {",
+              '            rows.push_str(&format!(r#"<li class="history-section">{}</li>"#, section));',
+              "            current_section = Some(section);",
+              "        }",
+              "        let url = html_escape(&e.url);",
+              "        let title = html_escape(&e.title);",
+              "        let when = format_history_timestamp(now, e.visited_at);",
+              '        rows.push_str(&format!(',
+              '            r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,',
+              "        ));",
+              "    }",
+          ])
+          if old_rows not in src:
+              print("History rows iterator not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_rows, new_rows, 1)
+
+          # 3. Simplify today/yesterday timestamps so the section header carries the date.
+          old_ts = "\n".join([
+              "    if now_days == then_days {",
+              '        return format!("Today {:02}:{:02}", hh, mm);',
+              "    }",
+              "    if now_days == then_days + 1 {",
+              '        return format!("Yesterday {:02}:{:02}", hh, mm);',
+              "    }",
+          ])
+          new_ts = "\n".join([
+              "    if now_days == then_days {",
+              '        return format!("{:02}:{:02}", hh, mm);',
+              "    }",
+              "    if now_days == then_days + 1 {",
+              '        return format!("{:02}:{:02}", hh, mm);',
+              "    }",
+          ])
+          if old_ts in src:
+              src = src.replace(old_ts, new_ts, 1)
+          else:
+              print("timestamp today/yesterday block not found; continuing")
+
+          # 4. Add CSS for section headers after the existing li.history rule.
+          old_css_match = re.search(
+              r'(li\.history\s*\{\{[^}]+\}\})',
+              src,
+          )
+          if not old_css_match:
+              print("History CSS anchor not found; aborting.")
+              raise SystemExit(1)
+          new_rule = "\n" + escape_braces(
+              ".history-section { font-size: 12px; font-weight: bold; color: var(--fg); text-transform: uppercase; letter-spacing: 0.5px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }"
+          )
+          src = src[: old_css_match.end()] + new_rule + src[old_css_match.end() :]
+
+          # 5. Update the filter script to hide empty sections.
+          old_js = escape_braces(
+              "\n".join([
+                  "  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.history')) : [];",
+                  "  input.addEventListener('input', function() {",
+                  "    var query = input.value.toLowerCase();",
+                  "    items.forEach(function(item) {",
+                  "      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';",
+                  "    });",
+                  "  });",
+              ])
+          )
+          new_js = escape_braces(
+              "\n".join([
+                  "  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.history')) : [];",
+                  "  var sections = list ? Array.prototype.slice.call(list.querySelectorAll('li.history-section')) : [];",
+                  "  input.addEventListener('input', function() {",
+                  "    var query = input.value.toLowerCase();",
+                  "    items.forEach(function(item) {",
+                  "      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';",
+                  "    });",
+                  "    sections.forEach(function(section) {",
+                  "      var visible = false;",
+                  "      var next = section.nextElementSibling;",
+                  "      while (next && !next.classList.contains('history-section')) {",
+                  "        if (next.style.display !== 'none' && next.classList.contains('history')) { visible = true; break; }",
+                  "        next = next.nextElementSibling;",
+                  "      }",
+                  "      section.style.display = visible ? '' : 'none';",
+                  "    });",
+                  "  });",
+              ])
+          )
+          if old_js not in src:
+              print("History filter script anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_js, new_js, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("about.rs updated for history date groups")
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "The history page now groups visits into Today, Yesterday, Last 7 days, Last 30 days, and Older sections, and the filter hides empty section headers. Verified with fmt, check, build, and targeted crate tests."

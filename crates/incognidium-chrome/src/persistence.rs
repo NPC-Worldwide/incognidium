@@ -92,6 +92,8 @@ pub struct Bookmark {
     pub title: String,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 /// All persisted user data.

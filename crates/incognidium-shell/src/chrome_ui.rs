@@ -1239,6 +1239,13 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
     let theme_css = theme.css_variables();
     let mut rows = String::new();
     for (idx, d) in items.iter().enumerate().rev() {
+        let status_slug = match d.status {
+            DownloadStatus::Pending => "pending",
+            DownloadStatus::InProgress => "in-progress",
+            DownloadStatus::Done => "completed",
+            DownloadStatus::Failed(_) => "failed",
+            DownloadStatus::Cancelled => "cancelled",
+        };
         let status_badge = status_badge(&d.status);
         let size_info = download_size_line(d);
         let progress_html = progress_bar(d);
@@ -1247,7 +1254,7 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
         let elapsed = format_elapsed(d.start_time);
 
         rows.push_str(&format!(
-            r#"<li class="download">
+            r#"<li class="download" data-status="{status_slug}">
 <div class="download-row">
 <div class="download-main">
 <div class="download-info">
@@ -1333,6 +1340,12 @@ li.download:last-child {{ border-bottom: none; }}
 .clear-actions {{ display: flex; gap: 8px; align-items: center; margin-left: auto; }}
 .clear-btn {{ display: inline-block; padding: 6px 12px; background: var(--container); border: 1px solid var(--border); border-radius: 4px; color: var(--fg); text-decoration: none; font-size: 13px; }}
 .clear-btn:hover {{ background: var(--border); }}
+.download-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.download-search::placeholder {{ color: var(--muted); }}
+.download-filters {{ display: flex; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap; }}
+.filter-btn {{ display: inline-block; padding: 4px 10px; font-size: 13px; border-radius: 12px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); }}
+.filter-btn:hover {{ background: var(--border); }}
+.filter-btn.active {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
 </style>
 </head>
 <body>
@@ -1343,11 +1356,45 @@ li.download:last-child {{ border-bottom: none; }}
 <a class="clear-btn" href="about:downloads?clear=1">Clear completed</a>
 <a class="clear-btn" href="about:downloads?clear=all">Clear all</a>
 </div>
+<input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" />
+<div class="download-filters"><a class="filter-btn active" href='#' data-filter="all">All</a><a class="filter-btn" href='#' data-filter="active">Active</a><a class="filter-btn" href='#' data-filter="completed">Completed</a><a class="filter-btn" href='#' data-filter="failed">Failed</a></div>
 </div>
 <ul>
 {}
 </ul>
 </div>
+<script>
+(function(){{
+  var input = document.querySelector('.download-search');
+  var list = document.querySelector('ul');
+  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.download:not(.empty)')) : [];
+  var buttons = document.querySelectorAll('.filter-btn');
+  var currentFilter = 'all';
+  function applyFilter() {{
+    var query = input ? input.value.toLowerCase() : '';
+    items.forEach(function(item) {{
+      var matchesText = item.textContent.toLowerCase().indexOf(query) !== -1;
+      var status = item.getAttribute('data-status');
+      var matchesFilter = currentFilter === 'all' ||
+        (currentFilter === 'active' && (status === 'pending' || status === 'in-progress')) ||
+        (currentFilter === 'completed' && status === 'completed') ||
+        (currentFilter === 'failed' && (status === 'failed' || status === 'cancelled'));
+      item.style.display = matchesText && matchesFilter ? '' : 'none';
+    }});
+    buttons.forEach(function(btn) {{
+      btn.classList.toggle('active', btn.getAttribute('data-filter') === currentFilter);
+    }});
+  }}
+  if (input) input.addEventListener('input', applyFilter);
+  buttons.forEach(function(btn) {{
+    btn.addEventListener('click', function(e) {{
+      e.preventDefault();
+      currentFilter = btn.getAttribute('data-filter');
+      applyFilter();
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>"#,
         theme_css, count, clearable_count_html, rows,

@@ -1,0 +1,133 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_settings_search
+description: |
+  Add a search box to the settings page so users can quickly find a setting by
+  typing a keyword from its label or description.
+inputs: []
+steps:
+  - name: edit_about_rs
+    engine: python
+    code: |
+      import os
+      import re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "about.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "settings-search" in src:
+          print("Settings search already present; skipping about.rs edits.")
+      else:
+          brace_open = "{" * 2
+          brace_close = "}" * 2
+
+          def escape_braces(s):
+              return s.replace("{", brace_open).replace("}", brace_close)
+
+          # 1. Insert a search input after the settings heading.
+          old_heading = '<h1>Settings</h1>\n{saved_banner}'
+          new_heading = '<h1>Settings</h1>\n{saved_banner}\n<input class="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" />'
+          if old_heading not in src:
+              print("Settings heading anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_heading, new_heading, 1)
+
+          # 2. Add CSS for the search input after the saved banner rule.
+          old_css_match = re.search(
+              r'(\.saved\s*\{\{[^}]+\}\})',
+              src,
+          )
+          if not old_css_match:
+              print("Settings CSS anchor not found; aborting.")
+              raise SystemExit(1)
+          new_rule = "\n" + escape_braces(
+              ".settings-search { width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }\n"
+              ".settings-search::placeholder { color: var(--muted); }"
+          )
+          src = src[: old_css_match.end()] + new_rule + src[old_css_match.end() :]
+
+          # 3. Add a filter script before the closing body tag.
+          old_body = "</button>\n</form>\n</div>\n</body>"
+          new_body = "</button>\n</form>\n</div>\n<script>\n" + escape_braces(
+              "\n".join([
+                  "(function(){",
+                  "  var input = document.querySelector('.settings-search');",
+                  "  if (!input) return;",
+                  "  var rows = document.querySelectorAll('.form-row');",
+                  "  input.addEventListener('input', function() {",
+                  "    var query = input.value.toLowerCase();",
+                  "    rows.forEach(function(row) {",
+                  "      row.style.display = row.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';",
+                  "    });",
+                  "  });",
+                  "})();",
+              ])
+          ) + "\n</script>\n</body>"
+          if old_body not in src:
+              print("Settings body anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_body, new_body, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("about.rs updated for settings search")
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "The settings page now has a search box that filters form rows by label or description. Verified with fmt, check, build, and targeted crate tests."

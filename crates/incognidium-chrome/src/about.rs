@@ -46,6 +46,21 @@ fn option_yes_no(value: bool, name: &str) -> String {
     .replace("NAME", name)
 }
 
+fn history_section_label(now_days: i64, then_days: i64) -> &'static str {
+    let diff = now_days - then_days;
+    if diff == 0 {
+        "Today"
+    } else if diff == 1 {
+        "Yesterday"
+    } else if diff <= 7 {
+        "Last 7 days"
+    } else if diff <= 30 {
+        "Last 30 days"
+    } else {
+        "Older"
+    }
+}
+
 fn format_history_timestamp(now_secs: u64, visited_at: u64) -> String {
     let diff = now_secs.saturating_sub(visited_at);
     if diff < 60 {
@@ -57,10 +72,10 @@ fn format_history_timestamp(now_secs: u64, visited_at: u64) -> String {
     let hh = (rem / 3600) as u32;
     let mm = ((rem % 3600) / 60) as u32;
     if now_days == then_days {
-        return format!("Today {:02}:{:02}", hh, mm);
+        return format!("{:02}:{:02}", hh, mm);
     }
     if now_days == then_days + 1 {
-        return format!("Yesterday {:02}:{:02}", hh, mm);
+        return format!("{:02}:{:02}", hh, mm);
     }
     let (year, month, day) = unix_days_to_ymd(then_days);
     let now_year = unix_days_to_ymd(now_days).0;
@@ -187,11 +202,22 @@ pub fn build_local_page(
         } else {
             None
         };
+        let folder = params.iter().find_map(|p| {
+            let mut it = p.splitn(2, '=');
+            if it.next() == Some("folder") {
+                it.next()
+                    .and_then(|v| urlencoding::decode(v).ok())
+                    .map(|s| s.into_owned())
+            } else {
+                None
+            }
+        });
         return Some(build_bookmarks_page(
             &user_data.bookmarks,
             &theme,
             edit_url.as_deref(),
             banner,
+            folder.as_deref(),
         ));
     }
     if url == "about:history" || url.starts_with("about:history?") {
@@ -254,8 +280,37 @@ pub fn build_home_page(
     let search_url = html_escape(&settings.search_engine_url);
     let home_url = html_escape(&settings.homepage);
     let theme_css = theme.css_variables();
-    let mut bm_items = String::new();
+    let mut bm_folders: Vec<(&str, Vec<&Bookmark>)> = Vec::new();
+    let mut bm_uncategorized: Vec<&Bookmark> = Vec::new();
     for bm in bookmarks.iter().rev().take(10) {
+        let folder = bm.folder.as_deref().unwrap_or("").trim();
+        if folder.is_empty() {
+            bm_uncategorized.push(bm);
+        } else if let Some(pos) = bm_folders.iter().position(|(f, _)| *f == folder) {
+            bm_folders[pos].1.push(bm);
+        } else {
+            bm_folders.push((folder, vec![bm]));
+        }
+    }
+    let mut bm_items = String::new();
+    for (folder, items) in bm_folders.iter() {
+        let escaped_folder = html_escape(folder);
+        let links: String = items
+            .iter()
+            .map(|bm| {
+                format!(
+                    r#"<li><a href="{}">{}</a></li>"#,
+                    html_escape(&bm.url),
+                    html_escape(&bm.title)
+                )
+            })
+            .collect();
+        bm_items.push_str(&format!(
+            r#"<div class="bookmark-folder-group"><h3>{}</h3><ul>{}</ul></div>"#,
+            escaped_folder, links
+        ));
+    }
+    for bm in bm_uncategorized.iter() {
         bm_items.push_str(&format!(
             r#"<li><a href="{}">{}</a></li>"#,
             html_escape(&bm.url),
@@ -353,6 +408,8 @@ li {{ margin: 8px 0; }}
 a {{ color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 a.history-link {{ display: block; }}
+.bookmark-folder-group {{ margin-bottom: 16px; }}
+.bookmark-folder-group h3 {{ font-size: 13px; font-weight: bold; color: var(--fg); text-transform: uppercase; letter-spacing: 0.5px; margin: 0 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }}
 a.history-link:hover .title {{ text-decoration: underline; }}
 .meta {{ color: var(--muted); font-size: 13px; margin-top: -16px; }}
 .top-sites {{ display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; margin: 24px 0 40px; }}
@@ -500,12 +557,15 @@ input[type="text"], select {{ width: 100%; box-sizing: border-box; padding: 8px;
 button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: #fff; border: none; border-radius: 4px; cursor: pointer; }}
 .note {{ color: var(--muted); font-size: 13px; margin-top: 8px; }}
 .saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
+.settings-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.settings-search::placeholder {{ color: var(--muted); }}
 </style>
 </head>
 <body>
 <div class="container">
 <h1>Settings</h1>
 {saved_banner}
+<input class="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" />
 <form method="GET" action="about:settings/set">
 <div class="form-row">
 <label for="search_engine_url">Search engine URL</label>
@@ -562,6 +622,19 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <button type="submit">Save settings</button>
 </form>
 </div>
+<script>
+(function(){{
+  var input = document.querySelector('.settings-search');
+  if (!input) return;
+  var rows = document.querySelectorAll('.form-row');
+  input.addEventListener('input', function() {{
+    var query = input.value.toLowerCase();
+    rows.forEach(function(row) {{
+      row.style.display = row.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>"#,
         theme_css = theme_css,
@@ -584,6 +657,7 @@ pub fn build_bookmarks_page(
     theme: &Theme,
     edit_url: Option<&str>,
     banner: Option<&str>,
+    folder: Option<&str>,
 ) -> String {
     let theme_css = theme.css_variables();
     let edit_url_str = edit_url.unwrap_or("");
@@ -593,6 +667,13 @@ pub fn build_bookmarks_page(
         .map(|b| {
             let title = html_escape(&b.title);
             let url = html_escape(&b.url);
+            let folder = b.folder.as_deref().unwrap_or("").trim();
+            let escaped_folder = html_escape(folder);
+            let folder_label = if folder.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<span class="folder">{}</span> · "#, escaped_folder)
+            };
             let delete_url = format!("about:bookmarks?delete={}", urlencoding::encode(&b.url));
             let edit_url_param = format!("about:bookmarks?edit={}", urlencoding::encode(&b.url));
             if edit_url_str == b.url {
@@ -605,16 +686,69 @@ pub fn build_bookmarks_page(
 <input type="hidden" name="old_url" value="{escaped_old_url}" />
 <div class="form-row"><label for="edit-title">Title</label><input type="text" id="edit-title" name="new_title" value="{escaped_title}" autofocus /></div>
 <div class="form-row"><label for="edit-url">Address</label><input type="text" id="edit-url" name="new_url" value="{escaped_old_url}" /></div>
+<div class="form-row"><label for="edit-folder">Folder</label><input type="text" id="edit-folder" class="folder-input" list="folder-list" name="new_folder" value="{escaped_folder}" placeholder="e.g. Work" /></div>
 <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>
 </form>
 </li>"#,
+                    escaped_folder = escaped_folder,
                 );
             }
             format!(
-                r#"<li class="bookmark"><a href="{url}">{title}</a><span class="url">{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>"#,
+                r#"<li class="bookmark" data-folder="{escaped_folder}"><a href="{url}">{title}</a><span class="url">{folder_label}{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>"#,
             )
         })
         .collect();
+    let folder_datalist = {
+        let mut folders: Vec<&str> = Vec::new();
+        for b in bookmarks.iter().rev() {
+            if let Some(ref f) = b.folder {
+                let trimmed = f.trim();
+                if !trimmed.is_empty() && !folders.contains(&trimmed) {
+                    folders.push(trimmed);
+                }
+            }
+        }
+        if folders.is_empty() {
+            String::new()
+        } else {
+            let options = folders
+                .iter()
+                .map(|f| format!(r#"<option value="{}">"#, html_escape(f)))
+                .collect::<String>();
+            format!(r#"<datalist id="folder-list">{}</datalist>"#, options)
+        }
+    };
+    let folder_filter = {
+        let mut folders: Vec<&str> = Vec::new();
+        for b in bookmarks.iter().rev() {
+            if let Some(ref f) = b.folder {
+                let trimmed = f.trim();
+                if !trimmed.is_empty() && !folders.contains(&trimmed) {
+                    folders.push(trimmed);
+                }
+            }
+        }
+        if folders.is_empty() {
+            String::new()
+        } else {
+            let options = folders
+                .iter()
+                .map(|f| {
+                    let selected = folder == Some(*f);
+                    format!(
+                        r#"<option value="{}"{}>{}</option>"#,
+                        html_escape(f),
+                        if selected { " selected" } else { "" },
+                        html_escape(f)
+                    )
+                })
+                .collect::<String>();
+            format!(
+                r#"<select class="bookmark-folder-filter" aria-label="Filter by folder"><option value="">All folders</option>{}</select>"#,
+                options,
+            )
+        }
+    };
     let count = bookmarks.len();
     let saved_banner = banner
         .map(|msg| format!(r#"<p class="saved">{}</p>"#, html_escape(msg)))
@@ -630,6 +764,7 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 .bookmark-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .bookmark-search::placeholder {{ color: var(--muted); }}
+.bookmark-folder-filter {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 0 0 12px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 ul {{ list-style: none; padding: 0; }}
 li.bookmark {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
 li.bookmark.editing {{ background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }}
@@ -639,6 +774,7 @@ a.history-link {{ display: block; }}
 a.history-link:hover .title {{ text-decoration: underline; }}
 .url {{ display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }}
 .edit, .delete {{ font-size: 12px; color: var(--muted); }}
+.folder {{ display: inline-block; padding: 1px 6px; background: var(--border); border-radius: 4px; font-size: 11px; color: var(--fg); }}
 .clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
 .empty {{ color: var(--muted); font-style: italic; }}
 .bookmark-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
@@ -659,6 +795,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 <h1>Bookmarks ({count})</h1>
 <a class="clear-all" href="about:bookmarks?clear=1">Clear all bookmarks</a>
 </div>
+{folder_filter}
 {saved_banner}
 <input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" />
 {list}
@@ -666,19 +803,28 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 <script>
 (function(){{
   var input = document.querySelector('.bookmark-search');
+  var select = document.querySelector('.bookmark-folder-filter');
   if (!input) return;
   var list = document.querySelector('ul');
-  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.bookmark')) : [];
-  input.addEventListener('input', function() {{
+  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.bookmark:not(.editing)')) : [];
+  function filter() {{
     var query = input.value.toLowerCase();
+    var folder = select ? select.value : '';
     items.forEach(function(item) {{
-      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+      var matchesText = item.textContent.toLowerCase().indexOf(query) !== -1;
+      var matchesFolder = !folder || item.getAttribute('data-folder') === folder;
+      item.style.display = matchesText && matchesFolder ? '' : 'none';
     }});
-  }});
+  }}
+  input.addEventListener('input', filter);
+  if (select) select.addEventListener('change', filter);
+  if (select && select.value) filter();
 }})();
-</script></body></html>"#,
+</script>{folder_datalist}</body></html>"#,
         theme_css = theme_css,
         count = count,
+        folder_filter = folder_filter,
+        folder_datalist = folder_datalist,
         list = if rows.is_empty() {
             r#"<p class="empty">No bookmarks yet. Open the menu and choose Add Bookmark.</p>"#
                 .to_string()
@@ -694,19 +840,23 @@ pub fn build_history_page(history: &[HistoryEntry], theme: &Theme) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let rows: String = history
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(idx, e)| {
-            let url = html_escape(&e.url);
-            let title = html_escape(&e.title);
-            let when = format_history_timestamp(now, e.visited_at);
-            format!(
-                r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,
-            )
-        })
-        .collect();
+    let now_days = (now / 86400) as i64;
+    let mut rows = String::new();
+    let mut current_section: Option<&'static str> = None;
+    for (idx, e) in history.iter().rev().enumerate() {
+        let then_days = (e.visited_at / 86400) as i64;
+        let section = history_section_label(now_days, then_days);
+        if current_section != Some(section) {
+            rows.push_str(&format!(r#"<li class="history-section">{}</li>"#, section));
+            current_section = Some(section);
+        }
+        let url = html_escape(&e.url);
+        let title = html_escape(&e.title);
+        let when = format_history_timestamp(now, e.visited_at);
+        rows.push_str(&format!(
+            r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,
+        ));
+    }
     let count = history.len();
     format!(
         r#"<!DOCTYPE html>
@@ -718,7 +868,8 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 .container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 ul {{ list-style: none; padding: 0; }}
-li.history {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
+li.history 
+.history-section {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
 a {{ font-size: 16px; color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 a.history-link {{ display: block; }}
@@ -747,10 +898,20 @@ a.history-link:hover .title {{ text-decoration: underline; }}
   if (!input) return;
   var list = document.querySelector('ul');
   var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.history')) : [];
+  var sections = list ? Array.prototype.slice.call(list.querySelectorAll('li.history-section')) : [];
   input.addEventListener('input', function() {{
     var query = input.value.toLowerCase();
     items.forEach(function(item) {{
       item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+    }});
+    sections.forEach(function(section) {{
+      var visible = false;
+      var next = section.nextElementSibling;
+      while (next && !next.classList.contains('history-section')) {{
+        if (next.style.display !== 'none' && next.classList.contains('history')){{ visible = true; break; }} 
+        next = next.nextElementSibling;
+      }}
+      section.style.display = visible ? '' : 'none';
     }});
   }});
 }})();

@@ -1,0 +1,202 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_downloads_status_filter
+description: |
+  Add status filter buttons to the downloads page so users can narrow the list
+  to active, completed, or failed downloads while keeping the text search.
+inputs: []
+steps:
+  - name: edit_chrome_ui_rs
+    engine: python
+    code: |
+      import os
+      import re
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-shell", "src", "chrome_ui.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      if "download-filters" in src:
+          print("Downloads status filter already present; skipping chrome_ui.rs edits.")
+      else:
+          # Helper to escape literal braces for content inside Rust format! raw strings.
+          brace_open = "{" * 2
+          brace_close = "}" * 2
+
+          def escape_braces(s):
+              return s.replace("{", brace_open).replace("}", brace_close)
+
+          # 1. Add a status slug for each download row and attach data-status.
+          old_row = 'r#"<li class="download">\n<div class="download-row">'
+          new_row = 'r#"<li class="download" data-status="{status_slug}">\n<div class="download-row">'
+          if old_row not in src:
+              print("Downloads row anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_row, new_row, 1)
+
+          # Compute the slug just before status_badge is built.
+          old_badge_line = '        let status_badge = status_badge(&d.status);'
+          new_badge_lines = "\n".join([
+              '        let status_slug = match d.status {',
+              '            DownloadStatus::Pending => "pending",',
+              '            DownloadStatus::InProgress => "in-progress",',
+              '            DownloadStatus::Done => "completed",',
+              '            DownloadStatus::Failed(_) => "failed",',
+              '            DownloadStatus::Cancelled => "cancelled",',
+              '        };',
+              '        let status_badge = status_badge(&d.status);',
+          ])
+          if old_badge_line not in src:
+              print("Downloads status_badge anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_badge_line, new_badge_lines, 1)
+
+          # 2. Insert filter buttons after the search input.
+          old_search = '<input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" />'
+          new_search = old_search + "\n" + escape_braces(
+              '<div class="download-filters">'
+              '<a class="filter-btn active" href=\'#\' data-filter="all">All</a> '
+              '<a class="filter-btn" href=\'#\' data-filter="active">Active</a> '
+              '<a class="filter-btn" href=\'#\' data-filter="completed">Completed</a> '
+              '<a class="filter-btn" href=\'#\' data-filter="failed">Failed</a>'
+              '</div>'
+          )
+          if old_search not in src:
+              print("Downloads search input anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_search, new_search, 1)
+
+          # 3. Add CSS for the filter buttons after the search placeholder rule.
+          old_css_match = re.search(
+              r'(\.download-search::placeholder\s*\{\{[^}]+\}\})',
+              src,
+          )
+          if not old_css_match:
+              print("Downloads CSS anchor not found; aborting.")
+              raise SystemExit(1)
+          new_rule = "\n" + escape_braces(
+              ".download-filters { display: flex; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap; }\n"
+              ".filter-btn { display: inline-block; padding: 4px 10px; font-size: 13px; border-radius: 12px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); }\n"
+              ".filter-btn:hover { background: var(--border); }\n"
+              ".filter-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }"
+          )
+          src = src[: old_css_match.end()] + new_rule + src[old_css_match.end() :]
+
+          # 4. Replace the text-only filter script with one that also filters by status.
+          old_js = escape_braces(
+              "\n".join([
+                  "(function(){",
+                  "  var input = document.querySelector('.download-search');",
+                  "  if (!input) return;",
+                  "  var list = document.querySelector('ul');",
+                  "  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.download:not(.empty)')) : [];",
+                  "  input.addEventListener('input', function() {",
+                  "    var query = input.value.toLowerCase();",
+                  "    items.forEach(function(item) {",
+                  "      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';",
+                  "    });",
+                  "  });",
+                  "})();",
+              ])
+          )
+          new_js = escape_braces(
+              "\n".join([
+                  "(function(){",
+                  "  var input = document.querySelector('.download-search');",
+                  "  var list = document.querySelector('ul');",
+                  "  var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.download:not(.empty)')) : [];",
+                  "  var buttons = document.querySelectorAll('.filter-btn');",
+                  "  var currentFilter = 'all';",
+                  "  function applyFilter() {",
+                  "    var query = input ? input.value.toLowerCase() : '';",
+                  "    items.forEach(function(item) {",
+                  "      var matchesText = item.textContent.toLowerCase().indexOf(query) !== -1;",
+                  "      var status = item.getAttribute('data-status');",
+                  "      var matchesFilter = currentFilter === 'all' ||",
+                  "        (currentFilter === 'active' && (status === 'pending' || status === 'in-progress')) ||",
+                  "        (currentFilter === 'completed' && status === 'completed') ||",
+                  "        (currentFilter === 'failed' && (status === 'failed' || status === 'cancelled'));",
+                  "      item.style.display = matchesText && matchesFilter ? '' : 'none';",
+                  "    });",
+                  "    buttons.forEach(function(btn) {",
+                  "      btn.classList.toggle('active', btn.getAttribute('data-filter') === currentFilter);",
+                  "    });",
+                  "  }",
+                  "  if (input) input.addEventListener('input', applyFilter);",
+                  "  buttons.forEach(function(btn) {",
+                  "    btn.addEventListener('click', function(e) {",
+                  "      e.preventDefault();",
+                  "      currentFilter = btn.getAttribute('data-filter');",
+                  "      applyFilter();",
+                  "    });",
+                  "  });",
+                  "})();",
+              ])
+          )
+          if old_js not in src:
+              print("Downloads filter script anchor not found; aborting.")
+              raise SystemExit(1)
+          src = src.replace(old_js, new_js, 1)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("chrome_ui.rs updated for downloads status filter")
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "The downloads page now has status filter buttons (All, Active, Completed, Failed) that work alongside the text search. Verified with fmt, check, build, and targeted crate tests."

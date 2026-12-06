@@ -10,8 +10,7 @@ use arboard::Clipboard;
 mod chrome_ui;
 use chrome_ui::{
     downloads_dir, draw_chevron, draw_scrollbar, draw_selection_highlight, pick_filename,
-    sanitize_filename, unique_path, DownloadManager, TextSelection, ToolbarButton, BTN_BACK_X,
-    BTN_SETTINGS_X,
+    unique_path, DownloadManager, TextSelection, ToolbarButton, BTN_BACK_X, BTN_SETTINGS_X,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -1305,6 +1304,10 @@ impl App {
                         params.get("new_url"),
                         params.get("new_title"),
                     ) {
+                        let new_folder = params
+                            .get("new_folder")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         let new_url = new_url.trim();
                         let new_title = new_title.trim();
                         if !new_url.is_empty() {
@@ -1312,6 +1315,7 @@ impl App {
                             {
                                 self.bookmarks[idx].url = new_url.to_string();
                                 self.bookmarks[idx].title = new_title.to_string();
+                                self.bookmarks[idx].folder = new_folder;
                                 if let Err(e) = save_bookmarks(&self.bookmarks) {
                                     eprintln!("Failed to save bookmarks: {e}");
                                 }
@@ -2031,8 +2035,48 @@ impl App {
             let right_edge = (phys_width as f32 - right_margin - 4.0 * scale)
                 .max(left_margin + overflow_btn_w + gap);
 
-            for (i, b) in self.bookmarks.iter().enumerate() {
-                let title = if b.title.is_empty() { &b.url } else { &b.title };
+            // Group bookmarks by folder so each folder occupies a single pill.
+            #[derive(Clone)]
+            struct BbGroup<'a> {
+                folder: Option<&'a str>,
+                bookmarks: Vec<&'a Bookmark>,
+                first_idx: usize,
+            }
+            let mut groups: Vec<BbGroup> = Vec::new();
+            for (idx, b) in self.bookmarks.iter().enumerate() {
+                if let Some(ref f) = b.folder {
+                    let folder = f.trim();
+                    if !folder.is_empty() {
+                        if let Some(g) = groups.iter_mut().find(|g| g.folder == Some(folder)) {
+                            g.bookmarks.push(b);
+                            continue;
+                        }
+                        groups.push(BbGroup {
+                            folder: Some(folder),
+                            bookmarks: vec![b],
+                            first_idx: idx,
+                        });
+                        continue;
+                    }
+                }
+                groups.push(BbGroup {
+                    folder: None,
+                    bookmarks: vec![b],
+                    first_idx: idx,
+                });
+            }
+
+            for (i, group) in groups.iter().enumerate() {
+                let title = if let Some(folder) = group.folder {
+                    folder.to_string()
+                } else {
+                    let b = group.bookmarks[0];
+                    if b.title.is_empty() {
+                        b.url.clone()
+                    } else {
+                        b.title.clone()
+                    }
+                };
                 let mut display = title.to_string();
                 while !display.is_empty()
                     && measure_toolbar_text(&format!("{}…", display), text_scale) > max_text_w
@@ -2046,16 +2090,16 @@ impl App {
                 let pill_w = (text_w + pad_x * 2.0).max(item_h);
 
                 // Reserve space for the overflow button whenever there are
-                // bookmarks remaining after this one.
-                let reserve = if i + 1 < self.bookmarks.len() {
+                // groups remaining after this one.
+                let reserve = if i + 1 < groups.len() {
                     overflow_btn_w + gap
                 } else {
                     0.0
                 };
 
                 if bx + pill_w + reserve > right_edge {
-                    // Not enough room: collect this bookmark and the rest into overflow.
-                    for ob in self.bookmarks.iter().skip(i) {
+                    // Not enough room: collect the bookmarks from this group onward.
+                    for ob in self.bookmarks.iter().skip(group.first_idx) {
                         let ob_title = if ob.title.is_empty() {
                             &ob.url
                         } else {
@@ -2097,7 +2141,12 @@ impl App {
                     fg.2,
                     text_scale,
                 );
-                bookmark_hit_rects.push((b.url.clone(), bx, by, pill_w, item_h));
+                let url = if let Some(folder) = group.folder {
+                    format!("about:bookmarks?folder={}", urlencoding::encode(folder))
+                } else {
+                    group.bookmarks[0].url.clone()
+                };
+                bookmark_hit_rects.push((url, bx, by, pill_w, item_h));
                 bx += pill_w + gap;
             }
 
@@ -3335,6 +3384,11 @@ impl App {
                         && !self.modifiers.shift_key() =>
                 {
                     self.find_bar_visible = true;
+                    let selected = self.selection.text.trim();
+                    if !selected.is_empty() && selected.chars().count() <= 120 {
+                        self.find_query = selected.to_string();
+                        self.selection.clear();
+                    }
                     self.find_all_selected = true;
                     self.find_select_start = 0;
                     self.find_select_end = self.find_query.chars().count();
@@ -3342,6 +3396,7 @@ impl App {
                     self.find_cursor_blink_start = Instant::now();
                     self.find_cursor_blink_phase = true;
                     self.request_redraw();
+                    self.update_find_matches();
                     return;
                 }
                 Key::Character(ch) if self.modifiers.control_key() && ch == "g" => {
@@ -4680,9 +4735,8 @@ impl App {
                 }
                 std::process::exit(0);
             }
-            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("d") => {
-                self.add_bookmark();
-                self.navigate("about:bookmarks");
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("s") => {
+                self.save_current_page();
                 true
             }
             Key::Character(ch) if ctrl && ch == "," => {
@@ -4889,6 +4943,7 @@ impl App {
                 title,
                 url,
                 created_at: created,
+                folder: None,
             });
             self.button_hint = Some("Bookmarked".to_string());
             self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
@@ -4909,6 +4964,7 @@ impl App {
             title,
             url,
             created_at: created,
+            folder: None,
         };
         // Avoid duplicates: replace existing entry with same URL
         self.bookmarks.retain(|b| b.url != entry.url);
@@ -6172,6 +6228,7 @@ impl App {
             title: display_title.to_string(),
             url: url.to_string(),
             created_at: created,
+            folder: None,
         };
         self.bookmarks.retain(|b| b.url != entry.url);
         self.bookmarks.push(entry);

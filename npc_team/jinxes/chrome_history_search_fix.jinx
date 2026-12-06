@@ -1,0 +1,94 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_history_search_fix
+description: |
+  Fix the history-page search script so section headers hide when all of their
+  items are filtered out.
+inputs: []
+steps:
+  - name: edit_about_rs
+    engine: python
+    code: |
+      import os
+
+      repo = os.getcwd()
+      path = os.path.join(repo, "crates", "incognidium-chrome", "src", "about.rs")
+      with open(path, "r") as f:
+          src = f.read()
+
+      # The original insertion lost the body of the visibility check, so
+      # sections never hide. We build single braces and double them at runtime
+      # because the JS lives inside a Rust format! raw string.
+      brace_open = "{" * 2
+      brace_close = "}" * 2
+      broken_line = "        if (next.style.display !== 'none' && next.classList.contains('history'))"
+      fixed_line = broken_line + brace_open + " visible = true; break; " + brace_close
+
+      if broken_line in src:
+          src = src.replace(broken_line, fixed_line, 1)
+          with open(path, "w") as f:
+              f.write(src)
+          print("Fixed history search script section-hiding logic.")
+      elif fixed_line in src:
+          print("History search script already correct; skipping.")
+      else:
+          print("History search script anchor not found; aborting.")
+          raise SystemExit(1)
+
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "fmt", "--all", "--check"], cwd=repo, capture_output=True, text=True, timeout=120)
+      if result.returncode != 0:
+          print("cargo fmt --all --check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "check"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo check FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo check OK")
+
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "build", "--bin", "incognidium"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo build --bin incognidium FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+      result = subprocess.run([cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"], cwd=repo, capture_output=True, text=True, timeout=1200)
+      if result.returncode != 0:
+          print("cargo test FAILED")
+          print(result.stderr[-1000:])
+          raise SystemExit(1)
+      print("cargo test OK")
+
+  - name: summary
+    engine: python
+    code: |
+      output = "Fixed the history-page search filter so date section headers disappear when all items below them are hidden by the query. Verified with fmt, check, build, and targeted crate tests."
