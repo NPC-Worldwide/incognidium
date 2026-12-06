@@ -9,8 +9,9 @@ use arboard::Clipboard;
 
 mod chrome_ui;
 use chrome_ui::{
-    draw_chevron, draw_scrollbar, draw_selection_highlight, DownloadManager, TextSelection,
-    ToolbarButton, BTN_BACK_X, BTN_SETTINGS_X,
+    downloads_dir, draw_chevron, draw_scrollbar, draw_selection_highlight, pick_filename,
+    sanitize_filename, unique_path, DownloadManager, TextSelection, ToolbarButton, BTN_BACK_X,
+    BTN_SETTINGS_X,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -426,6 +427,9 @@ struct ContextMenu {
     items: Vec<&'static str>,
     hover: Option<usize>,
     link_href: Option<String>,
+    link_node_id: Option<incognidium_dom::NodeId>,
+    image_src: Option<String>,
+    image_node_id: Option<incognidium_dom::NodeId>,
 }
 
 /// Dropdown menu shown when the bookmarks bar overflows.
@@ -2826,13 +2830,29 @@ impl App {
         }
 
         let page_y = logical_y - content_top as f32;
-        let link_href = self
-            .flat_box_at(logical_x, page_y)
-            .and_then(|fb| fb.link_href.clone());
+        let link_fbox = self.flat_box_at(logical_x, page_y);
+        let link_href = link_fbox.and_then(|fb| fb.link_href.clone());
+        let link_node_id = link_fbox.map(|fb| fb.node_id);
+        let image_fbox = self.image_at(logical_x, page_y);
+        let image_src = image_fbox.and_then(|fb| fb.image_src.clone());
+        let image_node_id = image_fbox.map(|fb| fb.node_id);
         let items = if link_href.is_some() {
-            vec!["Open Link", "Copy Link Address", "Bookmark This Link"]
+            vec![
+                "Open Link",
+                "Save Link As...",
+                "Copy Link Address",
+                "Bookmark This Link",
+            ]
+        } else if image_src.is_some() {
+            vec!["Open Image", "Save Image As...", "Copy Image Address"]
         } else {
-            vec!["Back", "Forward", "Reload", "Bookmark This Page"]
+            vec![
+                "Back",
+                "Forward",
+                "Reload",
+                "Save Page As...",
+                "Bookmark This Page",
+            ]
         };
         self.context_menu = Some(ContextMenu {
             x: phys_x,
@@ -2840,6 +2860,9 @@ impl App {
             items,
             hover: None,
             link_href,
+            link_node_id,
+            image_src,
+            image_node_id,
         });
         self.request_redraw();
     }
@@ -3930,6 +3953,26 @@ impl App {
         None
     }
 
+    /// Return the first image flat box under the given page-local point.
+    fn image_at(&self, page_x: f32, page_y: f32) -> Option<&incognidium_layout::FlatBox> {
+        for fbox in &self.flat_boxes {
+            let hit = page_x >= fbox.x
+                && page_x <= fbox.x + fbox.width
+                && page_y >= fbox.y
+                && page_y <= fbox.y + fbox.height;
+            if hit
+                && fbox
+                    .image_src
+                    .as_deref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            {
+                return Some(fbox);
+            }
+        }
+        None
+    }
+
     fn find_hover_url(&self, phys_x: f64, phys_y: f64) -> Option<String> {
         let scale = self
             .window
@@ -4800,6 +4843,30 @@ impl App {
         }
     }
 
+    /// Save the current page HTML to the configured downloads directory.
+    fn save_current_page(&mut self) {
+        let dir = downloads_dir(self.settings.downloads_dir.as_deref());
+        let _ = std::fs::create_dir_all(&dir);
+        let title = self.current_page_title();
+        let mut name = pick_filename(Some(&title), &self.current_url);
+        if !name.to_ascii_lowercase().ends_with(".html")
+            && !name.to_ascii_lowercase().ends_with(".htm")
+        {
+            name.push_str(".html");
+        }
+        let path = unique_path(&dir, &name);
+        match std::fs::write(&path, &self.html_content) {
+            Ok(_) => {
+                self.button_hint = Some(format!("Saved page to {}", path.display()));
+            }
+            Err(e) => {
+                self.button_hint = Some(format!("Save failed: {e}"));
+            }
+        }
+        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+        self.request_redraw();
+    }
+
     fn is_bookmarked(&self) -> bool {
         self.bookmarks.iter().any(|b| b.url == self.current_url)
     }
@@ -5241,6 +5308,7 @@ impl App {
                             | "Zoom Out"
                             | "Reset Zoom"
                             | "Bookmarks Bar"
+                            | "Save Page As..."
                     );
                     let (r, g, b) = if hovered {
                         (
@@ -6021,6 +6089,22 @@ impl App {
                     self.request_redraw();
                 }
             }
+            "Save Link As..." => {
+                if let Some(ref href) = self.context_menu.as_ref().and_then(|m| m.link_href.clone())
+                {
+                    if let Ok(resolved) = resolve_url(&self.current_url, href) {
+                        let suggested = self
+                            .context_menu
+                            .as_ref()
+                            .and_then(|m| m.link_node_id)
+                            .and_then(|id| self.link_download_attr(id));
+                        self.start_download(&resolved, suggested.as_deref());
+                        self.button_hint = Some("Download started".to_string());
+                        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                        self.request_redraw();
+                    }
+                }
+            }
             "Bookmark This Link" => {
                 if let Some(ref href) = self.context_menu.as_ref().and_then(|m| m.link_href.clone())
                 {
@@ -6033,11 +6117,45 @@ impl App {
                     self.request_redraw();
                 }
             }
+            "Open Image" => {
+                if let Some(ref src) = self.context_menu.as_ref().and_then(|m| m.image_src.clone())
+                {
+                    if let Ok(resolved) = resolve_url(&self.current_url, src) {
+                        self.navigate(&resolved);
+                    }
+                }
+            }
+            "Copy Image Address" => {
+                if let Some(ref src) = self.context_menu.as_ref().and_then(|m| m.image_src.clone())
+                {
+                    let resolved =
+                        resolve_url(&self.current_url, src).unwrap_or_else(|_| src.clone());
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(resolved);
+                    }
+                    self.button_hint = Some("Image address copied".to_string());
+                    self.request_redraw();
+                }
+            }
+            "Save Image As..." => {
+                if let Some(ref src) = self.context_menu.as_ref().and_then(|m| m.image_src.clone())
+                {
+                    if let Ok(resolved) = resolve_url(&self.current_url, src) {
+                        self.start_download(&resolved, None);
+                        self.button_hint = Some("Download started".to_string());
+                        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                        self.request_redraw();
+                    }
+                }
+            }
             "Bookmark This Page" => {
                 self.add_bookmark();
                 self.button_hint = Some("Bookmarked".to_string());
                 self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 self.request_redraw();
+            }
+            "Save Page As..." => {
+                self.save_current_page();
             }
             _ => {}
         }
@@ -6273,6 +6391,7 @@ impl App {
             "Zoom Out" => self.zoom_out(),
             "Reset Zoom" => self.zoom_reset(),
             "Full Screen" => self.toggle_fullscreen(),
+            "Save Page As..." => self.save_current_page(),
             "Select All" => self.focus_address_bar(),
             "Copy" => {
                 if !self.selection.text.is_empty() {
@@ -8405,6 +8524,7 @@ const MENU_BAR: &[MenuItem<'static>] = &[
             MenuItem::Item("New Window", Some("Ctrl+N"), false, false),
             MenuItem::Item("New Window", Some("Ctrl+Shift+N"), false, false),
             MenuItem::Item("Open Location...", Some("Ctrl+L"), false, false),
+            MenuItem::Item("Save Page As...", None, false, false),
             MenuItem::Item("Close Window", Some("Ctrl+W"), true, false),
             MenuItem::Item("Quit", Some("Ctrl+Q"), false, false),
         ],

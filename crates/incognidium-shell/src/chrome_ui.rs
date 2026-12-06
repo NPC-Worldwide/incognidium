@@ -1152,7 +1152,7 @@ impl DownloadManager {
     }
 }
 
-fn downloads_dir(custom_dir: Option<&str>) -> PathBuf {
+pub(crate) fn downloads_dir(custom_dir: Option<&str>) -> PathBuf {
     if let Some(dir) = custom_dir {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
@@ -1165,7 +1165,7 @@ fn downloads_dir(custom_dir: Option<&str>) -> PathBuf {
         .join("Downloads")
 }
 
-fn pick_filename(suggested: Option<&str>, url: &str) -> String {
+pub(crate) fn pick_filename(suggested: Option<&str>, url: &str) -> String {
     if let Some(s) = suggested {
         let s = s.trim();
         if !s.is_empty() {
@@ -1186,7 +1186,7 @@ fn pick_filename(suggested: Option<&str>, url: &str) -> String {
     sanitize_filename(name)
 }
 
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')') {
@@ -1203,7 +1203,7 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn unique_path(dir: &PathBuf, name: &str) -> PathBuf {
+pub(crate) fn unique_path(dir: &PathBuf, name: &str) -> PathBuf {
     let candidate = dir.join(name);
     if !candidate.exists() {
         return candidate;
