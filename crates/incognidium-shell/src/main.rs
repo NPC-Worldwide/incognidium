@@ -4830,12 +4830,86 @@ impl App {
         self.navigate("about:settings?reset=1");
     }
 
+    fn selectable_menu_item_indices(items: &[MenuItem<'static>]) -> Vec<usize> {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| match item {
+                MenuItem::Item(_, _, _, disabled) => !disabled,
+                MenuItem::Submenu(_, _) => false,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn next_selectable_menu_item(
+        items: &[MenuItem<'static>],
+        current: Option<usize>,
+        direction: i8,
+    ) -> Option<usize> {
+        let selectable = Self::selectable_menu_item_indices(items);
+        if selectable.is_empty() {
+            return None;
+        }
+        if let Some(cur) = current {
+            let pos = selectable.iter().position(|&i| i == cur).unwrap_or(0);
+            let next = if direction > 0 {
+                (pos + 1) % selectable.len()
+            } else {
+                pos.checked_sub(1).unwrap_or(selectable.len() - 1)
+            };
+            Some(selectable[next])
+        } else if direction > 0 {
+            Some(selectable[0])
+        } else {
+            Some(*selectable.last().unwrap())
+        }
+    }
+
+    fn find_menu_item_by_letter(
+        items: &[MenuItem<'static>],
+        letter: char,
+        current: Option<usize>,
+    ) -> Option<usize> {
+        let selectable = Self::selectable_menu_item_indices(items);
+        if selectable.is_empty() {
+            return None;
+        }
+        let needle = letter.to_lowercase().next().unwrap_or(letter);
+        let start = current
+            .and_then(|cur| selectable.iter().position(|&i| i == cur))
+            .unwrap_or(0);
+        for offset in 1..=selectable.len() {
+            let pos = (start + offset) % selectable.len();
+            let idx = selectable[pos];
+            if let MenuItem::Item(label, _, _, _) = &items[idx] {
+                let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
+                if first_lower == Some(needle) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_top_level_menu_by_letter(letter: char) -> Option<usize> {
+        let needle = letter.to_lowercase().next().unwrap_or(letter);
+        MENU_BAR.iter().position(|item| {
+            let label = match item {
+                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _) => label,
+            };
+            let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
+            first_lower == Some(needle)
+        })
+    }
+
     fn handle_menu_keys(&mut self, event: &KeyEvent) -> bool {
         let idx = match self.menu_active {
             Some(i) => i,
             None => return false,
         };
         let count = MENU_BAR.len();
+        let items = Self::item_children(&MENU_BAR[idx]);
         match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft) => {
                 self.menu_active = Some(if idx == 0 { count - 1 } else { idx - 1 });
@@ -4850,23 +4924,21 @@ impl App {
                 true
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if self.menu_item_hover.is_none() {
-                    self.menu_item_hover = Some(0);
-                }
+                self.menu_item_hover =
+                    Self::next_selectable_menu_item(items, self.menu_item_hover, 1);
                 self.request_redraw();
                 true
             }
             Key::Named(NamedKey::ArrowUp) => {
-                self.menu_item_hover = self.menu_item_hover.map(|i| i.saturating_sub(1));
+                self.menu_item_hover =
+                    Self::next_selectable_menu_item(items, self.menu_item_hover, -1);
                 self.request_redraw();
                 true
             }
-            Key::Named(NamedKey::Enter) => {
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 if let Some(item_idx) = self.menu_item_hover {
-                    if let MenuItem::Submenu(_, items) = MENU_BAR[idx] {
-                        if let Some(MenuItem::Item(label, _, _, _)) = items.get(item_idx) {
-                            self.execute_menu_item(label);
-                        }
+                    if let MenuItem::Item(label, _, _, _) = &items[item_idx] {
+                        self.execute_menu_item(label);
                     }
                     self.menu_active = None;
                     self.menu_item_hover = None;
@@ -4878,6 +4950,19 @@ impl App {
                 self.menu_active = None;
                 self.menu_item_hover = None;
                 self.request_redraw();
+                true
+            }
+            Key::Character(ch)
+                if ch.chars().count() == 1
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key() =>
+            {
+                if let Some(c) = ch.chars().next() {
+                    self.menu_item_hover =
+                        Self::find_menu_item_by_letter(items, c, self.menu_item_hover);
+                    self.request_redraw();
+                }
                 true
             }
             _ => false,
@@ -5081,6 +5166,22 @@ impl App {
             Key::Character(ch) if alt && ch.eq_ignore_ascii_case("d") => {
                 self.focus_address_bar();
                 true
+            }
+            Key::Character(ch) if alt && ch.chars().count() == 1 => {
+                // Alt+letter opens the matching top-level menu (e.g. Alt+F for File).
+                if let Some(c) = ch.chars().next() {
+                    if let Some(idx) = Self::find_top_level_menu_by_letter(c) {
+                        self.menu_active = Some(idx);
+                        self.menu_item_hover = Self::next_selectable_menu_item(
+                            Self::item_children(&MENU_BAR[idx]),
+                            None,
+                            1,
+                        );
+                        self.request_redraw();
+                        return true;
+                    }
+                }
+                false
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("u") => {
                 self.navigate("about:source");
@@ -7030,15 +7131,41 @@ impl App {
             "Reset Zoom" => self.zoom_reset(),
             "Full Screen" => self.toggle_fullscreen(),
             "Save Page As..." => self.save_current_page(),
-            "Select All" => self.focus_address_bar(),
-            "Copy" => {
-                if !self.selection.text.is_empty() {
-                    if let Some(cb) = self.clipboard.as_mut() {
-                        let _ = cb.set_text(self.selection.text.clone());
-                    }
-                    self.button_hint = Some("Copied selection".to_string());
-                    self.request_redraw();
+            "Select All" => {
+                if self.address_focused {
+                    self.address_all_selected = true;
+                    self.address_select_start = 0;
+                    self.address_select_end = self.address_text.len();
+                    self.cursor_pos = self.address_text.len();
+                } else {
+                    self.selection.select_all_page();
+                    let text = self.selection.collect_text(&self.flat_boxes);
+                    self.selection.text = text;
                 }
+                self.request_redraw();
+            }
+            "Copy" => {
+                let to_copy = if self.address_focused {
+                    self.address_selection_text()
+                        .unwrap_or_else(|| self.address_text.clone())
+                } else if !self.selection.text.is_empty() {
+                    self.selection.text.clone()
+                } else {
+                    String::new()
+                };
+                if !to_copy.is_empty() {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(to_copy);
+                    }
+                    if self.address_focused {
+                        self.address_copy_hint_until =
+                            Some(Instant::now() + Duration::from_millis(1500));
+                    } else {
+                        self.button_hint = Some("Copied selection".to_string());
+                        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                self.request_redraw();
             }
             "Copy Page Address" => {
                 let url = self.current_url.clone();
@@ -7060,9 +7187,9 @@ impl App {
                 }
             }
             "Paste" => {
-                if self.address_focused {
-                    let pasted = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok());
-                    if let Some(text) = pasted {
+                let pasted = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok());
+                if let Some(text) = pasted {
+                    if self.address_focused {
                         if self.address_all_selected {
                             self.address_text.clear();
                             self.cursor_pos = 0;
@@ -7074,8 +7201,15 @@ impl App {
                                 self.cursor_pos += 1;
                             }
                         }
-                        self.request_redraw();
+                    } else if !self.selection.text.is_empty() {
+                        // Replace the current page selection with pasted text by copying it
+                        // to the clipboard and then treating it as a new selection.
+                        self.selection.text =
+                            text.chars().filter(|c| *c >= ' ' && *c != '\x7f').collect();
+                    } else {
+                        // No focused editable area; paste nothing for now.
                     }
+                    self.request_redraw();
                 }
             }
             _ => {}

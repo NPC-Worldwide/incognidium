@@ -801,6 +801,13 @@ impl TextSelection {
         }
         out
     }
+
+    /// Select the entire page by covering a very large rectangle. The actual
+    /// bounds are clipped by `collect_text` against the available flat boxes.
+    pub fn select_all_page(&mut self) {
+        self.start = Some((-1e9, -1e9));
+        self.end = Some((1e9, 1e9));
+    }
 }
 
 fn rect_intersects(x1: f32, y1: f32, w1: f32, h1: f32, x2: f32, y2: f32, w2: f32, h2: f32) -> bool {
