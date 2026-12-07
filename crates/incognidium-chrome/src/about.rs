@@ -535,6 +535,19 @@ pub fn build_settings_page(settings: &Settings, theme: &Theme, banner: Option<&s
         .unwrap_or_default();
     let hints_opt = option_yes_no(settings.show_toolbar_hints, "show_toolbar_hints");
     let bookmarks_bar_opt = option_yes_no(settings.show_bookmarks_bar, "show_bookmarks_bar");
+    let default_zoom = settings.default_zoom;
+    let default_zoom_opt = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+        .iter()
+        .map(|z| {
+            let pct = (*z * 100.0) as i32;
+            let selected = if (z - default_zoom).abs() < 0.001 {
+                " selected"
+            } else {
+                ""
+            };
+            format!(r#"<option value="{}"{}>{}%</option>"#, z, selected, pct)
+        })
+        .collect::<String>();
     let downloads = html_escape(settings.downloads_dir.as_deref().unwrap_or(""));
     let default_accent = format!(
         "#{:02x}{:02x}{:02x}",
@@ -557,8 +570,26 @@ input[type="text"], select {{ width: 100%; box-sizing: border-box; padding: 8px;
 button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: #fff; border: none; border-radius: 4px; cursor: pointer; }}
 .note {{ color: var(--muted); font-size: 13px; margin-top: 8px; }}
 .saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
+.reset-settings {{ margin-left: 12px; padding: 8px 16px; font-size: 14px; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }}
+.reset-settings:hover {{ color: var(--fg); border-color: var(--fg); }}
+.settings-shortcuts-link {{ margin-left: 12px; font-size: 14px; color: var(--link); text-decoration: none; }}
+.settings-shortcuts-link:hover {{ text-decoration: underline; }}
+.theme-preview {{ margin: 20px 0; }}
+.theme-preview h3 {{ font-size: 14px; margin: 0 0 10px; color: var(--fg); }}
+.preview-card {{ border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--container); }}
+.preview-toolbar {{ display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--toolbar-bg, var(--border)); border-bottom: 1px solid var(--border); }}
+.preview-dot {{ width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }}
+.preview-line {{ height: 8px; background: var(--border); border-radius: 4px; margin: 6px 0; width: 100%; }}
+.preview-body {{ padding: 14px; }}
+.preview-heading {{ height: 16px; width: 45%; background: var(--fg); border-radius: 4px; margin-bottom: 12px; opacity: 0.85; }}
+.preview-button {{ display: inline-block; margin-top: 12px; padding: 6px 12px; background: var(--accent); color: #fff; border-radius: 4px; font-size: 12px; }}
+.preset-colors {{ display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }}
+.preset {{ width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--border); background: var(--preset-bg); cursor: pointer; }}
+.preset:hover {{ border-color: var(--fg); transform: scale(1.1); }}
+.preset:focus {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 .settings-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .settings-search::placeholder {{ color: var(--muted); }}
+.no-results {{ display: none; color: var(--muted); font-size: 14px; padding: 12px 0; }}
 </style>
 </head>
 <body>
@@ -566,6 +597,7 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <h1>Settings</h1>
 {saved_banner}
 <input class="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" />
+<p class="no-results" id="settings-no-results">No settings match your search.</p>
 <form method="GET" action="about:settings/set">
 <div class="form-row">
 <label for="search_engine_url">Search engine URL</label>
@@ -615,11 +647,43 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <p class="note">Display the bookmarks bar below the toolbar for quick access.</p>
 </div>
 <div class="form-row">
+<label for="default_zoom">Default zoom</label>
+<select id="default_zoom" name="default_zoom">
+{default_zoom_opt}
+</select>
+<p class="note">Default page zoom level used when the browser starts.</p>
+</div>
+<div class="form-row">
 <label for="accent_color">Accent color</label>
 <input type="color" id="accent_color" name="accent_color" value="{accent_color}">
 <p class="note">Override the default theme accent color.</p>
+<div class="preset-colors">
+  <button type='button' class='preset' data-color='#0d6efd' aria-label='Blue'></button>
+  <button type='button' class='preset' data-color='#198754' aria-label='Green'></button>
+  <button type='button' class='preset' data-color='#dc3545' aria-label='Red'></button>
+  <button type='button' class='preset' data-color='#fd7e14' aria-label='Orange'></button>
+  <button type='button' class='preset' data-color='#6f42c1' aria-label='Purple'></button>
+  <button type='button' class='preset' data-color='#d63384' aria-label='Pink'></button>
 </div>
-<button type="submit">Save settings</button>
+</div>
+<div class="theme-preview">
+      <h3>Preview</h3>
+      <div class="preview-card">
+        <div class="preview-toolbar">
+          <div class="preview-dot"></div>
+          <div class="preview-line" style="width:60%"></div>
+        </div>
+        <div class="preview-body">
+          <div class="preview-heading"></div>
+          <div class="preview-line"></div>
+          <div class="preview-line" style="width:80%"></div>
+          <div class="preview-button">Button</div>
+        </div>
+      </div>
+    </div>
+    <button type="submit">Save settings</button>
+    <button type="button" class="reset-settings" id="reset-settings">Reset to defaults</button>
+    <a class="settings-shortcuts-link" href="about:shortcuts">Keyboard shortcuts</a>
 </form>
 </div>
 <script>
@@ -629,10 +693,42 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
   var rows = document.querySelectorAll('.form-row');
   input.addEventListener('input', function() {{
     var query = input.value.toLowerCase();
+    var anyVisible = false;
     rows.forEach(function(row) {{
-      row.style.display = row.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
+      var visible = row.textContent.toLowerCase().indexOf(query) !== -1;
+      row.style.display = visible ? '' : 'none';
+      if (visible) anyVisible = true;
+    }});
+    var noResults = document.getElementById('settings-no-results');
+    if (noResults) noResults.style.display = (query && !anyVisible) ? 'block' : 'none';
+  }});
+}})();
+</script>
+<script>
+(function(){{
+  var picker = document.getElementById('accent_color');
+  var preview = document.querySelector('.theme-preview');
+  if (!picker || !preview) return;
+  function updatePreview() {{
+    preview.style.setProperty('--accent', picker.value);
+  }}
+  picker.addEventListener('input', updatePreview);
+  updatePreview();
+  document.querySelectorAll('.preset-colors .preset').forEach(function(btn) {{
+    btn.style.setProperty('--preset-bg', btn.getAttribute('data-color'));
+    btn.addEventListener('click', function() {{
+      picker.value = btn.getAttribute('data-color');
+      updatePreview();
     }});
   }});
+  var resetBtn = document.getElementById('reset-settings');
+  if (resetBtn) {{
+    resetBtn.addEventListener('click', function() {{
+      if (confirm('Reset all settings to their defaults?')) {{
+        window.location.href = 'about:settings/reset';
+      }}
+    }});
+  }}
 }})();
 </script>
 </body>
@@ -694,7 +790,7 @@ pub fn build_bookmarks_page(
                 );
             }
             format!(
-                r#"<li class="bookmark" data-folder="{escaped_folder}"><a href="{url}">{title}</a><span class="url">{folder_label}{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}">delete</a></span></li>"#,
+                r#"<li class="bookmark" data-folder="{escaped_folder}"><a href="{url}">{title}</a><span class="url">{folder_label}{url} — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}" onclick="return confirm('Are you sure you want to delete this bookmark?')">delete</a></span></li>"#,
             )
         })
         .collect();
@@ -764,6 +860,9 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 .bookmark-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .bookmark-search::placeholder {{ color: var(--muted); }}
+.bookmark-actions-secondary {{ display: flex; gap: 10px; margin: 0 0 16px; flex-wrap: wrap; }}
+.bookmark-actions-secondary .btn {{ display: inline-block; padding: 6px 12px; font-size: 13px; border-radius: 4px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); cursor: pointer; }}
+.bookmark-actions-secondary .btn:hover {{ background: var(--border); }}
 .bookmark-folder-filter {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 0 0 12px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 ul {{ list-style: none; padding: 0; }}
 li.bookmark {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
@@ -777,6 +876,8 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 .folder {{ display: inline-block; padding: 1px 6px; background: var(--border); border-radius: 4px; font-size: 11px; color: var(--fg); }}
 .clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
 .empty {{ color: var(--muted); font-style: italic; }}
+.history-no-results {{ display: none; color: var(--muted); font-size: 14px; padding: 12px 0; }}
+.bookmark-no-results {{ display: none; color: var(--muted); font-size: 14px; padding: 12px 0; }}
 .bookmark-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
 .saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
 .form-row {{ margin-bottom: 10px; }}
@@ -793,11 +894,17 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 <div class="container">
 <div class="bookmark-actions">
 <h1>Bookmarks ({count})</h1>
-<a class="clear-all" href="about:bookmarks?clear=1">Clear all bookmarks</a>
+<a class="clear-all" href="about:bookmarks?clear=1" onclick="return confirm('Are you sure you want to clear all bookmarks?')">Clear all bookmarks</a>
 </div>
 {folder_filter}
 {saved_banner}
 <input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" />
+<div class="bookmark-actions-secondary">
+  <a class="btn" href="about:bookmarks?export=1">Export bookmarks</a>
+  <button type="button" class="btn" id="bookmark-import-btn">Import bookmarks</button>
+  <input type="file" id="bookmark-import-file" accept=".json" style="display:none" />
+</div>
+<p class="bookmark-no-results" id="bookmark-no-results">No bookmarks match your filter.</p>
 {list}
 </div>
 <script>
@@ -810,15 +917,39 @@ a.history-link:hover .title {{ text-decoration: underline; }}
   function filter() {{
     var query = input.value.toLowerCase();
     var folder = select ? select.value : '';
+    var anyVisible = false;
     items.forEach(function(item) {{
       var matchesText = item.textContent.toLowerCase().indexOf(query) !== -1;
       var matchesFolder = !folder || item.getAttribute('data-folder') === folder;
-      item.style.display = matchesText && matchesFolder ? '' : 'none';
+      var visible = matchesText && matchesFolder;
+      item.style.display = visible ? '' : 'none';
+      if (visible) anyVisible = true;
     }});
+    var noResults = document.getElementById('bookmark-no-results');
+    if (noResults) noResults.style.display = (query || folder) && !anyVisible ? 'block' : 'none';
   }}
   input.addEventListener('input', filter);
   if (select) select.addEventListener('change', filter);
   if (select && select.value) filter();
+}})();
+</script>
+<script>
+(function(){{
+  var btn = document.getElementById('bookmark-import-btn');
+  var input = document.getElementById('bookmark-import-file');
+  if (!btn || !input) return;
+  btn.addEventListener('click', function() {{ input.click(); }});
+  input.addEventListener('change', function() {{
+    var file = input.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function() {{
+      var text = reader.result;
+      var url = 'about:bookmarks?import=1&data=' + encodeURIComponent(text);
+      window.location.href = url;
+    }};
+    reader.readAsText(file);
+  }});
 }})();
 </script>{folder_datalist}</body></html>"#,
         theme_css = theme_css,
@@ -854,7 +985,8 @@ pub fn build_history_page(history: &[HistoryEntry], theme: &Theme) -> String {
         let title = html_escape(&e.title);
         let when = format_history_timestamp(now, e.visited_at);
         rows.push_str(&format!(
-            r#"<li class="history"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}">delete</a></li>"#,
+            r#"<li class="history" data-timestamp="{visited_at}"><a class="history-link" href="{url}"><span class="title">{title}</span><span class="meta">{when} — {url}</span></a><a class="delete" href="about:history?delete={idx}" onclick="return confirm('Are you sure you want to delete this history item?')">delete</a></li>"#,
+            visited_at = e.visited_at,
         ));
     }
     let count = history.len();
@@ -868,7 +1000,7 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 .container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 ul {{ list-style: none; padding: 0; }}
-li.history 
+li.history,
 .history-section {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
 a {{ font-size: 16px; color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
@@ -881,15 +1013,22 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 .clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
 .delete {{ font-size: 12px; color: var(--muted); margin-left: 8px; }}
 .history-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
+.history-date-filter {{ display: flex; gap: 8px; margin: 0 0 16px; flex-wrap: wrap; }}
+.date-filter {{ padding: 6px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.date-filter:hover {{ background: var(--border); }}
+.date-filter.active {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
 </style>
 </head>
 <body>
 <div class="container">
 <div class="history-actions">
 <h1>History ({count})</h1>
-<a class="clear-all" href="about:history?clear=1">Clear all history</a>
+<a class="clear-all" href="about:history?clear=1" onclick="return confirm('Are you sure you want to clear all history?')">Clear all history</a>
 </div>
 <input class="history-search" type="search" placeholder="Filter history" aria-label="Filter history" autocomplete="off" />
+
+<div class="history-date-filter" role="group" aria-label="Filter by date"><button type="button" class="date-filter active" data-days="all">All</button> <button type="button" class="date-filter" data-days="1">Today</button> <button type="button" class="date-filter" data-days="2">Yesterday</button> <button type="button" class="date-filter" data-days="7">7 days</button> <button type="button" class="date-filter" data-days="30">30 days</button></div>
+<p class="history-no-results" id="history-no-results">No history matches your filter.</p>
 {list}
 </div>
 <script>
@@ -899,21 +1038,46 @@ a.history-link:hover .title {{ text-decoration: underline; }}
   var list = document.querySelector('ul');
   var items = list ? Array.prototype.slice.call(list.querySelectorAll('li.history')) : [];
   var sections = list ? Array.prototype.slice.call(list.querySelectorAll('li.history-section')) : [];
-  input.addEventListener('input', function() {{
-    var query = input.value.toLowerCase();
-    items.forEach(function(item) {{
-      item.style.display = item.textContent.toLowerCase().indexOf(query) !== -1 ? '' : 'none';
-    }});
-    sections.forEach(function(section) {{
-      var visible = false;
-      var next = section.nextElementSibling;
-      while (next && !next.classList.contains('history-section')) {{
-        if (next.style.display !== 'none' && next.classList.contains('history')){{ visible = true; break; }} 
-        next = next.nextElementSibling;
-      }}
-      section.style.display = visible ? '' : 'none';
-    }});
+  var now = Math.floor(Date.now() / 1000);
+var day = 24 * 60 * 60;
+var activeDays = 'all';
+function itemMatches(item, query){{
+  var textMatch = item.textContent.toLowerCase().indexOf(query) !== -1;
+  if (!textMatch) return false;
+  if (activeDays === 'all') return true;
+  var ts = parseInt(item.getAttribute('data-timestamp'), 10) || 0;
+  var cutoff = now - (parseInt(activeDays, 10) * day);
+  return ts >= cutoff;
+}}
+function update(){{
+  var query = input.value.toLowerCase();
+  var anyVisible = false;
+  items.forEach(function(item) {{
+    var visible = itemMatches(item, query);
+    item.style.display = visible ? '' : 'none';
+    if (visible) anyVisible = true;
   }});
+  sections.forEach(function(section){{
+    var visible = false;
+    var next = section.nextElementSibling;
+    while (next && !next.classList.contains('history-section')){{
+      if (next.style.display !== 'none' && next.classList.contains('history')) {{ visible = true; break; }}
+      next = next.nextElementSibling;
+    }}
+    section.style.display = visible ? '' : 'none';
+  }});
+  var noResults = document.getElementById('history-no-results');
+  if (noResults) noResults.style.display = (query && !anyVisible) ? 'block' : 'none';
+}}
+input.addEventListener('input', update);
+document.querySelectorAll('.history-date-filter .date-filter').forEach(function(btn){{
+  btn.addEventListener('click', function(){{
+    document.querySelectorAll('.history-date-filter .date-filter').forEach(function(b) {{ b.classList.remove('active'); }});
+    btn.classList.add('active');
+    activeDays = btn.getAttribute('data-days');
+    update();
+  }});
+}});
 }})();
 </script></body></html>"#,
         theme_css = theme_css,
@@ -977,11 +1141,13 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>New Window</td><td class="shortcut">Ctrl+N</td></tr>
 <tr><td>Open Location</td><td class="shortcut">Ctrl+L</td></tr>
 <tr><td>Close Window</td><td class="shortcut">Ctrl+W</td></tr>
+<tr><td>Save Page As...</td><td class="shortcut">Ctrl+S</td></tr>
 <tr><td>Back</td><td class="shortcut">Alt+Left</td></tr>
 <tr><td>Forward</td><td class="shortcut">Alt+Right</td></tr>
 <tr><td>Reload</td><td class="shortcut">Ctrl+R</td></tr>
 <tr><td>Stop</td><td class="shortcut">Esc</td></tr>
 <tr><td>Home</td><td class="shortcut">Alt+Home</td></tr>
+<tr><td>Toggle Bookmarks Bar</td><td class="shortcut">Ctrl+Shift+B</td></tr>
 <tr class="group-header"><td colspan="2">View</td></tr>
 <tr><td>Zoom In</td><td class="shortcut">Ctrl++</td></tr>
 <tr><td>Zoom Out</td><td class="shortcut">Ctrl+-</td></tr>
@@ -989,6 +1155,9 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>Full Screen</td><td class="shortcut">F11</td></tr>
 <tr class="group-header"><td colspan="2">Edit</td></tr>
 <tr><td>Find</td><td class="shortcut">Ctrl+F</td></tr>
+<tr><td>Find Previous Match</td><td class="shortcut">Shift+Enter</td></tr>
+<tr><td>Case-Sensitive Find</td><td class="shortcut">Alt+C</td></tr>
+<tr><td>Paste and Go</td><td class="shortcut">Ctrl+Shift+V</td></tr>
 <tr><td>Cut</td><td class="shortcut">Ctrl+X</td></tr>
 <tr><td>Copy</td><td class="shortcut">Ctrl+C</td></tr>
 <tr><td>Paste</td><td class="shortcut">Ctrl+V</td></tr>
@@ -1001,9 +1170,10 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>Clear Console</td><td class="shortcut">Ctrl+K</td></tr>
 <tr><td>Console</td><td class="shortcut">Ctrl+I</td></tr>
 <tr><td>Scroll Console</td><td class="shortcut">↑ ↓ PgUp PgDown Home End</td></tr>
-<tr><td>Toggle Theme</td><td class="shortcut">Ctrl+Shift+T</td></tr>
 <tr class="group-header"><td colspan="2">Bookmarks &amp; History</td></tr>
+<tr><td>Reopen Closed Tab</td><td class="shortcut">Ctrl+Shift+T</td></tr>
 <tr><td>Show All History</td><td class="shortcut">Ctrl+H</td></tr>
+<tr><td>Show Bookmarks</td><td class="shortcut">Ctrl+Shift+O</td></tr>
 <tr><td>Add Bookmark</td><td class="shortcut">Ctrl+D</td></tr>
 </tbody>
 </table>
@@ -1040,6 +1210,7 @@ h1 {{ font-size: 48px; font-weight: 400; margin-bottom: 16px; color: var(--fg); 
 .btn-primary:hover {{ opacity: 0.9; }}
 .btn-secondary {{ background: var(--container); color: var(--fg); border: 1px solid var(--border); }}
 .btn-secondary:hover {{ background: var(--border); }}
+.reload-hint {{ font-size: 13px; color: var(--muted); margin-top: 20px; }}
 </style>
 </head>
 <body>
@@ -1051,6 +1222,7 @@ h1 {{ font-size: 48px; font-weight: 400; margin-bottom: 16px; color: var(--fg); 
 <a class="btn btn-primary" href="{url_escaped}">Retry</a>
 <a class="btn btn-secondary" href="{home}">Home</a>
 </div>
+<p class="reload-hint">Reload via browser chrome: menu <b>View &gt; Reload</b> or <b>Ctrl+R</b>.</p>
 </div>
 </body>
 </html>"#,

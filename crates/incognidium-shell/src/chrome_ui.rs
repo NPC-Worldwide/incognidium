@@ -1292,6 +1292,18 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
             )
         })
         .count();
+    let failed_count = items
+        .iter()
+        .filter(|d| matches!(d.status, DownloadStatus::Failed(_) | DownloadStatus::Cancelled))
+        .count();
+    let retry_failed_html = if failed_count > 0 {
+        format!(
+            r#"<a class="clear-btn" href="about:downloads?retry_failed=1">Retry failed ({})</a>"#,
+            failed_count
+        )
+    } else {
+        String::new()
+    };
     let clearable_count_html = if clearable_count > 0 {
         format!(
             r#"<span class="clear-count">{} clearable</span>"#,
@@ -1333,6 +1345,7 @@ li.download:last-child {{ border-bottom: none; }}
 .btn-primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
 .btn-primary:hover {{ filter: brightness(1.1); background: var(--accent); }}
 .empty {{ color: var(--muted); font-style: italic; }}
+.download-no-results {{ display: none; color: var(--muted); font-size: 14px; padding: 12px 0; }}
 .downloads-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px; }}
 .downloads-header h1 {{ margin: 0; }}
 .clear-count {{ font-size: 13px; color: var(--muted); margin-left: 8px; }}
@@ -1353,11 +1366,14 @@ li.download:last-child {{ border-bottom: none; }}
 <div class="downloads-header">
 <h1>Downloads ({})</h1>{}
 <div class="clear-actions">
+{}
+<a class="clear-btn" href="about:downloads?open_dir=1">Open folder</a>
 <a class="clear-btn" href="about:downloads?clear=1">Clear completed</a>
 <a class="clear-btn" href="about:downloads?clear=all">Clear all</a>
 </div>
 <input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" />
 <div class="download-filters"><a class="filter-btn active" href='#' data-filter="all">All</a><a class="filter-btn" href='#' data-filter="active">Active</a><a class="filter-btn" href='#' data-filter="completed">Completed</a><a class="filter-btn" href='#' data-filter="failed">Failed</a></div>
+<p class="download-no-results" id="download-no-results">No downloads match your filter.</p>
 </div>
 <ul>
 {}
@@ -1372,6 +1388,7 @@ li.download:last-child {{ border-bottom: none; }}
   var currentFilter = 'all';
   function applyFilter() {{
     var query = input ? input.value.toLowerCase() : '';
+    var anyVisible = false;
     items.forEach(function(item) {{
       var matchesText = item.textContent.toLowerCase().indexOf(query) !== -1;
       var status = item.getAttribute('data-status');
@@ -1379,11 +1396,15 @@ li.download:last-child {{ border-bottom: none; }}
         (currentFilter === 'active' && (status === 'pending' || status === 'in-progress')) ||
         (currentFilter === 'completed' && status === 'completed') ||
         (currentFilter === 'failed' && (status === 'failed' || status === 'cancelled'));
-      item.style.display = matchesText && matchesFilter ? '' : 'none';
+      var visible = matchesText && matchesFilter;
+      item.style.display = visible ? '' : 'none';
+      if (visible) anyVisible = true;
     }});
     buttons.forEach(function(btn) {{
       btn.classList.toggle('active', btn.getAttribute('data-filter') === currentFilter);
     }});
+    var noResults = document.getElementById('download-no-results');
+    if (noResults) noResults.style.display = (query || currentFilter !== 'all') && !anyVisible ? 'block' : 'none';
   }}
   if (input) input.addEventListener('input', applyFilter);
   buttons.forEach(function(btn) {{
@@ -1397,7 +1418,7 @@ li.download:last-child {{ border-bottom: none; }}
 </script>
 </body>
 </html>"#,
-        theme_css, count, clearable_count_html, rows,
+        theme_css, count, clearable_count_html, retry_failed_html, rows,
     )
 }
 

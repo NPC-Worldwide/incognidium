@@ -81,6 +81,8 @@ const BTN_SIZE: f32 = 28.0;
 const BTN_Y: f32 = 6.0;
 const ADDR_BAR_STAR_SIZE: f32 = 16.0;
 const ADDR_BAR_STAR_MARGIN: f32 = 6.0;
+const ADDR_BAR_CLEAR_SIZE: f32 = 14.0;
+const ADDR_BAR_CLEAR_MARGIN: f32 = 6.0;
 
 /// Load the embedded transparent logo and downscale it to a window-icon size.
 fn load_window_icon() -> Option<Icon> {
@@ -136,9 +138,10 @@ fn parse_settings_query(
     Option<StartupBehavior>,
     Option<bool>,
     Option<String>,
+    Option<f32>,
 ) {
     let Some(qs) = url.splitn(2, '?').nth(1) else {
-        return (None, None, None, None, None, None, None, None);
+        return (None, None, None, None, None, None, None, None, None);
     };
     let mut search = None;
     let mut home = None;
@@ -148,6 +151,7 @@ fn parse_settings_query(
     let mut show_bookmarks_bar = None;
     let mut startup_behavior = None;
     let mut accent_color = None;
+    let mut default_zoom = None;
     for pair in qs.split('&') {
         let mut it = pair.splitn(2, '=');
         let key = it.next().unwrap_or("");
@@ -189,6 +193,11 @@ fn parse_settings_query(
                 "accent_color" => {
                     accent_color = Some(decoded.into_owned());
                 }
+                "default_zoom" => {
+                    if let Ok(z) = decoded.parse::<f32>() {
+                        default_zoom = Some(z.clamp(0.5, 3.0));
+                    }
+                }
                 _ => {}
             }
         }
@@ -202,6 +211,7 @@ fn parse_settings_query(
         startup_behavior,
         show_bookmarks_bar,
         accent_color,
+        default_zoom,
     )
 }
 
@@ -376,6 +386,11 @@ struct App {
     // Persistent browser history
     history_entries: Vec<HistoryEntry>,
 
+    // Recently closed page URLs for Reopen Closed Tab (max 10)
+    closed_tabs: Vec<String>,
+    // Set to true by callers that reuse navigate() for an in-place refresh.
+    skip_record_closed_tab: bool,
+
     // Active menu-bar dropdown (index of top-level menu)
     menu_active: Option<usize>,
     menu_item_hover: Option<usize>,
@@ -397,11 +412,14 @@ struct App {
     find_all_selected: bool,
     find_select_start: usize,
     find_select_end: usize,
+    find_case_sensitive: bool,
     find_cursor_blink_start: Instant,
     find_cursor_blink_phase: bool,
     address_suggestions: Vec<AddressSuggestion>,
     address_suggestion_index: Option<usize>,
     last_window_geometry_save: Option<Instant>,
+    // Track the last close attempt to confirm exit while downloads are active.
+    last_close_attempt: Option<Instant>,
 
     // In-app console / log overlay
     console_visible: bool,
@@ -419,7 +437,7 @@ struct App {
     bookmark_overflow_menu: Option<BookmarkOverflowMenu>,
 }
 
-/// A right-click context menu shown over the page.
+/// A right-click context menu shown over the page or address bar.
 struct ContextMenu {
     x: f32,
     y: f32,
@@ -428,7 +446,8 @@ struct ContextMenu {
     link_href: Option<String>,
     link_node_id: Option<incognidium_dom::NodeId>,
     image_src: Option<String>,
-    image_node_id: Option<incognidium_dom::NodeId>,
+    /// True when this menu belongs to the address bar rather than the page.
+    address_bar: bool,
 }
 
 /// Dropdown menu shown when the bookmarks bar overflows.
@@ -480,6 +499,7 @@ impl App {
     ) -> Self {
         let theme = Theme::from_name(settings.theme, true)
             .with_accent_color(settings.accent_color.as_deref());
+        let default_zoom = settings.default_zoom;
         App {
             html_content: initial_html,
             current_url: initial_url.clone(),
@@ -535,11 +555,13 @@ impl App {
             modifiers: ModifiersState::empty(),
             bookmarks: load_bookmarks(),
             history_entries: load_history(),
+            closed_tabs: Vec::new(),
+            skip_record_closed_tab: false,
             menu_active: None,
             menu_item_hover: None,
             is_fullscreen: false,
             frame_count: 0,
-            zoom_factor: 1.0,
+            zoom_factor: default_zoom,
             zoom_flash: None,
             find_bar_visible: false,
             find_query: String::new(),
@@ -549,11 +571,13 @@ impl App {
             find_all_selected: false,
             find_select_start: 0,
             find_select_end: 0,
+            find_case_sensitive: false,
             find_cursor_blink_start: Instant::now(),
             find_cursor_blink_phase: true,
             address_suggestions: Vec::new(),
             address_suggestion_index: None,
             last_window_geometry_save: None,
+            last_close_attempt: None,
             clipboard: Clipboard::new().ok(),
             console_visible: true,
             console_lines: Vec::new(),
@@ -628,6 +652,12 @@ impl App {
 
     fn navigate(&mut self, url_input: &str) {
         let url_str = url_input.to_string();
+        // Remember the current page as a recently closed tab before leaving it,
+        // unless the caller is reusing navigate() for an in-place refresh.
+        if !self.skip_record_closed_tab {
+            self.record_closed_tab();
+        }
+        self.skip_record_closed_tab = false;
         log::info!("Navigating to {}", url_str);
         self.status_message = Some(format!("Loading {}...", url_str));
         self.request_redraw();
@@ -676,6 +706,7 @@ impl App {
                 new_startup_behavior,
                 new_show_bookmarks_bar,
                 new_accent_color,
+                new_default_zoom,
             ) = parse_settings_query(&url_str);
             let mut changed = false;
             if let Some(ref search) = new_search {
@@ -710,6 +741,10 @@ impl App {
                 self.settings.startup_behavior = sb;
                 changed = true;
             }
+            if let Some(z) = new_default_zoom {
+                self.settings.default_zoom = z;
+                changed = true;
+            }
             if let Some(ref accent) = new_accent_color {
                 let trimmed = accent.trim();
                 let base_accent = incognidium_chrome::Theme::from_name(
@@ -740,6 +775,11 @@ impl App {
                 }
             }
             self.navigate("about:settings?saved=1");
+            return;
+        }
+        // Handle explicit settings reset from the settings page button.
+        if url_str == "about:settings/reset" {
+            self.reset_settings();
             return;
         }
 
@@ -1245,6 +1285,8 @@ impl App {
         if self.show_local_page(&url) {
             return;
         }
+        // Reload refreshes the current page; do not treat it as closing a tab.
+        self.skip_record_closed_tab = true;
         self.navigate(&url);
     }
 
@@ -1333,6 +1375,55 @@ impl App {
                     self.button_hint = Some("Bookmarks cleared".to_string());
                     render_url = "about:bookmarks".to_string();
                 }
+                if qs.split('&').any(|p| p == "export=1") {
+                    let json = serde_json::to_string_pretty(&self.bookmarks)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let dir = downloads_dir(self.settings.downloads_dir.as_deref());
+                    let name = format!(
+                        "incognidium-bookmarks-{}.json",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    );
+                    let path = dir.join(name);
+                    match std::fs::write(&path, json) {
+                        Err(e) => {
+                            self.button_hint = Some(format!("Export failed: {e}"));
+                        }
+                        Ok(_) => {
+                            self.button_hint =
+                                Some(format!("Exported bookmarks to {}", path.display()));
+                        }
+                    }
+                    render_url = "about:bookmarks".to_string();
+                }
+                if qs.split('&').any(|p| p == "import=1") {
+                    let mut imported = 0;
+                    if let Some(data) = params.get("data") {
+                        match serde_json::from_str::<Vec<Bookmark>>(data) {
+                            Err(e) => {
+                                self.button_hint = Some(format!("Import failed: {e}"));
+                            }
+                            Ok(items) => {
+                                for b in items {
+                                    if !b.url.trim().is_empty() {
+                                        self.bookmarks.retain(|x| x.url != b.url);
+                                        self.bookmarks.push(b);
+                                        imported += 1;
+                                    }
+                                }
+                                if let Err(e) = save_bookmarks(&self.bookmarks) {
+                                    eprintln!("Failed to save imported bookmarks: {e}");
+                                }
+                                self.button_hint = Some(format!("Imported {} bookmarks", imported));
+                            }
+                        }
+                    } else {
+                        self.button_hint = Some("Import failed: no data".to_string());
+                    }
+                    render_url = "about:bookmarks".to_string();
+                }
             }
         }
 
@@ -1379,6 +1470,47 @@ impl App {
                 if qs.split('&').any(|p| p == "clear=all") {
                     self.downloads.clear_all();
                     self.button_hint = Some("All downloads cleared".to_string());
+                }
+                if qs.split('&').any(|p| p == "open_dir=1" || p == "open_dir") {
+                    if let Some(ref dir) = self.settings.downloads_dir {
+                        let path = std::path::Path::new(dir);
+                        match open_path(path) {
+                            Err(e) => {
+                                self.button_hint = Some(format!("Open folder failed: {e}"));
+                            }
+                            Ok(_) => {
+                                self.button_hint = Some(format!("Opened {}", path.display()));
+                            }
+                        }
+                    } else {
+                        self.button_hint = Some("Downloads folder not set".to_string());
+                    }
+                }
+                if qs
+                    .split('&')
+                    .any(|p| p == "retry_failed=1" || p == "retry_failed")
+                {
+                    let mut retried = 0;
+                    let ids: Vec<u64> = self
+                        .downloads
+                        .items()
+                        .iter()
+                        .filter(|d| {
+                            matches!(
+                                d.status,
+                                chrome_ui::DownloadStatus::Failed(_)
+                                    | chrome_ui::DownloadStatus::Cancelled
+                            )
+                        })
+                        .map(|d| d.id)
+                        .collect();
+                    for id in ids {
+                        if self.downloads.retry(id) {
+                            retried += 1;
+                        }
+                    }
+                    self.button_hint = Some(format!("Retrying {retried} failed downloads"));
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 }
                 for pair in qs.split('&') {
                     let mut it = pair.splitn(2, '=');
@@ -2453,6 +2585,7 @@ impl App {
                 self.find_select_start,
                 self.find_select_end,
                 show_cursor,
+                self.find_case_sensitive,
                 &self.theme,
             );
         }
@@ -2510,28 +2643,20 @@ impl App {
                 );
             }
         }
-        // Show current zoom level in the bottom-right corner.
-        if self.zoom_factor != 1.0 {
-            let zoom_pct = format!("{:.0}%", self.zoom_factor * 100.0);
-            let bar_h = 20.0 * scale;
+        // Show zoom percentage on the right when not at 100%.
+        if (self.zoom_factor - 1.0).abs() > 0.001 {
+            let pct = (self.zoom_factor * 100.0).round() as i32;
+            let zoom_label = format!("{}%", pct);
+            let zoom_w = measure_toolbar_text(&zoom_label, scale);
             let pad = 8.0 * scale;
-            let text_w = measure_toolbar_text(&zoom_pct, scale);
-            let bar_w = text_w + pad * 2.0;
-            let bar_x = (phys_width as f32 - bar_w - pad).max(0.0);
-            let bar_y = phys_height as f32 - bar_h;
-            let zoom_bg = self.theme.toolbar_bg;
-            let zoom_fg = self.theme.chrome_fg;
-            draw_toolbar_rect(
-                &mut full, bar_x, bar_y, bar_w, bar_h, zoom_bg.0, zoom_bg.1, zoom_bg.2,
-            );
             draw_toolbar_text(
                 &mut full,
-                bar_x + pad,
-                bar_y + bar_h * 0.68,
-                &zoom_pct,
-                zoom_fg.0,
-                zoom_fg.1,
-                zoom_fg.2,
+                phys_width as f32 - zoom_w - pad,
+                status_bar_y + (STATUS_BAR_HEIGHT as f32 * scale) * 0.68,
+                &zoom_label,
+                self.theme.status_bar_fg.0,
+                self.theme.status_bar_fg.1,
+                self.theme.status_bar_fg.2,
                 scale,
             );
         }
@@ -2873,6 +2998,34 @@ impl App {
             }
         }
 
+        // Address bar right-click shows a text-editing context menu.
+        let addr_y = MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP;
+        if logical_y >= addr_y
+            && logical_y <= addr_y + ADDR_BAR_HEIGHT
+            && logical_x >= ADDR_BAR_LEFT
+        {
+            self.focus_address_bar();
+            self.context_menu = Some(ContextMenu {
+                x: phys_x,
+                y: phys_y,
+                items: vec![
+                    "Cut",
+                    "Copy",
+                    "Paste",
+                    "Paste and Go",
+                    "Select All",
+                    "Copy Page Address",
+                ],
+                hover: None,
+                link_href: None,
+                link_node_id: None,
+                image_src: None,
+                address_bar: true,
+            });
+            self.request_redraw();
+            return;
+        }
+
         // Only show a context menu over the page area, not on the chrome.
         if logical_y < chrome_h as f32 {
             return;
@@ -2884,7 +3037,7 @@ impl App {
         let link_node_id = link_fbox.map(|fb| fb.node_id);
         let image_fbox = self.image_at(logical_x, page_y);
         let image_src = image_fbox.and_then(|fb| fb.image_src.clone());
-        let image_node_id = image_fbox.map(|fb| fb.node_id);
+        let reloading = self.is_navigating() || self.images_loading.load(Ordering::SeqCst);
         let items = if link_href.is_some() {
             vec![
                 "Open Link",
@@ -2895,13 +3048,18 @@ impl App {
         } else if image_src.is_some() {
             vec!["Open Image", "Save Image As...", "Copy Image Address"]
         } else {
-            vec![
-                "Back",
-                "Forward",
-                "Reload",
-                "Save Page As...",
-                "Bookmark This Page",
-            ]
+            let mut page_items = vec!["Back", "Forward"];
+            if reloading {
+                page_items.push("Stop");
+            } else {
+                page_items.push("Reload");
+            }
+            if !self.selection.text.is_empty() {
+                page_items.push("Copy");
+            }
+            page_items.push("Save Page As...");
+            page_items.push("Bookmark This Page");
+            page_items
         };
         self.context_menu = Some(ContextMenu {
             x: phys_x,
@@ -2911,7 +3069,7 @@ impl App {
             link_href,
             link_node_id,
             image_src,
-            image_node_id,
+            address_bar: false,
         });
         self.request_redraw();
     }
@@ -3065,13 +3223,21 @@ impl App {
             let btn_y = y + (h - btn_size) * 0.5;
             let gap = 4.0 * scale;
             let close_x = x + bar_w - pad - btn_size;
-            let next_x = close_x - btn_size - gap;
+            let case_x = close_x - btn_size - gap;
+            let next_x = case_x - btn_size - gap;
             let prev_x = next_x - btn_size - gap;
             let in_button = |bx: f32, by: f32| {
                 phys_x >= bx && phys_x <= bx + btn_size && phys_y >= by && phys_y <= by + btn_size
             };
             if in_button(close_x, btn_y) {
                 self.close_find_bar();
+                return;
+            }
+            if in_button(case_x, btn_y) {
+                self.find_case_sensitive = !self.find_case_sensitive;
+                self.update_find_matches();
+                self.scroll_to_find_match();
+                self.request_redraw();
                 return;
             }
             if !self.find_matches.is_empty() {
@@ -3435,7 +3601,16 @@ impl App {
                     if self.find_query.is_empty() {
                         self.close_find_bar();
                     } else if !self.find_matches.is_empty() {
-                        self.find_current = (self.find_current + 1) % self.find_matches.len();
+                        // Shift+Enter moves to the previous match.
+                        if self.modifiers.shift_key() {
+                            self.find_current = if self.find_current == 0 {
+                                self.find_matches.len() - 1
+                            } else {
+                                self.find_current - 1
+                            };
+                        } else {
+                            self.find_current = (self.find_current + 1) % self.find_matches.len();
+                        }
                         self.scroll_to_find_match();
                     }
                     return;
@@ -3840,6 +4015,31 @@ impl App {
                 self.address_select_start = 0;
                 self.address_select_end = 0;
                 self.request_redraw();
+            }
+            Key::Character(ref ch)
+                if self.address_focused
+                    && (self.modifiers.control_key() || self.modifiers.super_key())
+                    && self.modifiers.shift_key()
+                    && ch.eq_ignore_ascii_case("v") =>
+            {
+                // Paste and go: paste clipboard into the address bar and navigate.
+                let pasted = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok());
+                if let Some(text) = pasted {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        self.address_text = text.clone();
+                        self.cursor_pos = self.address_text.len();
+                        self.address_all_selected = false;
+                        self.address_select_start = 0;
+                        self.address_select_end = 0;
+                        self.address_suggestions.clear();
+                        self.address_suggestion_index = None;
+                        let resolved = resolve_search_or_url(&self.settings, &self.address_text);
+                        self.address_focused = false;
+                        self.navigate(&resolved);
+                    }
+                }
+                return;
             }
             Key::Character(ref ch)
                 if self.modifiers.control_key() || self.modifiers.super_key() =>
@@ -4466,6 +4666,26 @@ impl App {
         let addr_w = window_width - ADDR_BAR_LEFT - ADDR_BAR_RIGHT_MARGIN;
         let star_size = ADDR_BAR_STAR_SIZE;
         let star_margin = ADDR_BAR_STAR_MARGIN;
+        let clear_size = ADDR_BAR_CLEAR_SIZE;
+        let clear_margin = ADDR_BAR_CLEAR_MARGIN;
+        let clear_x0 = ADDR_BAR_LEFT + addr_w - star_margin - star_size - clear_margin - clear_size;
+        let clear_y0 = addr_y + (ADDR_BAR_HEIGHT - clear_size) / 2.0;
+        if self.address_focused
+            && !self.address_text.is_empty()
+            && logical_x >= clear_x0
+            && logical_x <= clear_x0 + clear_size
+            && logical_y >= clear_y0
+            && logical_y <= clear_y0 + clear_size
+        {
+            self.address_text.clear();
+            self.cursor_pos = 0;
+            self.address_select_start = 0;
+            self.address_select_end = 0;
+            self.address_all_selected = false;
+            self.refresh_address_suggestions();
+            self.request_redraw();
+            return;
+        }
         let star_x0 = ADDR_BAR_LEFT + addr_w - star_margin - star_size;
         let star_y0 = addr_y + (ADDR_BAR_HEIGHT - star_size) / 2.0;
         if logical_x >= star_x0
@@ -4599,7 +4819,7 @@ impl App {
             return;
         }
         self.settings = load_settings();
-        self.zoom_factor = 1.0;
+        self.zoom_factor = self.settings.default_zoom;
         self.settings.window_width = None;
         self.settings.window_height = None;
         self.settings.window_x = None;
@@ -4680,6 +4900,25 @@ impl App {
         self.request_redraw();
     }
 
+    fn record_closed_tab(&mut self) {
+        if self.current_url.starts_with("about:") {
+            return;
+        }
+        let url = self.current_url.clone();
+        // Remove existing duplicate so the most recent is at the end.
+        self.closed_tabs.retain(|u| u != &url);
+        self.closed_tabs.push(url);
+        while self.closed_tabs.len() > 10 {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        if let Some(url) = self.closed_tabs.pop() {
+            self.navigate(&url);
+        }
+    }
+
     fn clear_bookmarks(&mut self) {
         self.bookmarks.clear();
         if let Err(e) = save_bookmarks(&self.bookmarks) {
@@ -4712,10 +4951,13 @@ impl App {
                 true
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("q") => {
-                if let Some(ref w) = self.window {
-                    w.request_redraw();
+                if self.confirm_exit() {
+                    if let Some(ref w) = self.window {
+                        w.request_redraw();
+                    }
+                    std::process::exit(0);
                 }
-                std::process::exit(0);
+                true
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("n") => {
                 let home = self.settings.homepage.clone();
@@ -4727,13 +4969,22 @@ impl App {
                 self.navigate(&home);
                 true
             }
-            Key::Character(ch)
-                if ctrl && ch.eq_ignore_ascii_case("w") && !self.modifiers.shift_key() =>
-            {
-                if let Some(ref w) = self.window {
-                    w.request_redraw();
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("w") => {
+                let force = self.modifiers.shift_key();
+                if force || self.confirm_exit() {
+                    if let Some(ref w) = self.window {
+                        w.request_redraw();
+                    }
+                    std::process::exit(0);
                 }
-                std::process::exit(0);
+                true
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("d") => {
+                self.add_bookmark();
+                self.button_hint = Some("Bookmark added".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                self.request_redraw();
+                true
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("s") => {
                 self.save_current_page();
@@ -4783,8 +5034,24 @@ impl App {
                 self.go_forward();
                 true
             }
+            Key::Named(NamedKey::Escape) if self.context_menu.is_some() => {
+                self.context_menu = None;
+                self.request_redraw();
+                true
+            }
             Key::Named(NamedKey::Escape) if self.find_bar_visible => {
                 self.close_find_bar();
+                true
+            }
+            Key::Character(ch)
+                if self.find_bar_visible
+                    && self.modifiers.alt_key()
+                    && ch.eq_ignore_ascii_case("c") =>
+            {
+                self.find_case_sensitive = !self.find_case_sensitive;
+                self.update_find_matches();
+                self.scroll_to_find_match();
+                self.request_redraw();
                 true
             }
             Key::Named(NamedKey::Escape) if self.menu_active.is_some() => {
@@ -4836,7 +5103,7 @@ impl App {
             Key::Character(ch)
                 if ctrl && ch.eq_ignore_ascii_case("t") && self.modifiers.shift_key() =>
             {
-                self.toggle_theme();
+                self.reopen_closed_tab();
                 true
             }
             Key::Character(ch)
@@ -5006,6 +5273,31 @@ impl App {
             }
         }
     }
+    /// Exit the process, but warn first if downloads are still active.
+    /// A second call within the confirmation window will exit anyway.
+    fn confirm_exit(&mut self) -> bool {
+        if self.downloads.active_count() == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let confirm = self
+            .last_close_attempt
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(4));
+        if confirm {
+            return true;
+        }
+        self.last_close_attempt = Some(now);
+        let count = self.downloads.active_count();
+        self.button_hint = Some(format!(
+            "{} download{} active — close again to exit",
+            count,
+            if count == 1 { "" } else { "s" }
+        ));
+        self.button_hint_until = Some(now + Duration::from_secs(4));
+        self.request_redraw();
+        false
+    }
+
     fn save_window_geometry_if_needed(&mut self) {
         let window = match &self.window {
             Some(w) => w,
@@ -5365,6 +5657,7 @@ impl App {
                             | "Reset Zoom"
                             | "Bookmarks Bar"
                             | "Save Page As..."
+                            | "Reopen Closed Tab"
                     );
                     let (r, g, b) = if hovered {
                         (
@@ -5583,6 +5876,7 @@ impl App {
     fn close_find_bar(&mut self) {
         self.find_bar_visible = false;
         self.find_query.clear();
+        self.find_case_sensitive = false;
         self.find_matches.clear();
         self.find_current = 0;
         self.find_cursor_pos = 0;
@@ -5631,6 +5925,7 @@ impl App {
         select_start: usize,
         select_end: usize,
         show_cursor: bool,
+        case_sensitive: bool,
         theme: &Theme,
     ) {
         let h = 32.0 * scale;
@@ -5685,8 +5980,39 @@ impl App {
             scale,
         );
 
+        // Case-sensitivity toggle to the left of navigation buttons.
+        let case_x = close_x - btn_size - gap;
+        let case_bg = if case_sensitive {
+            theme.accent
+        } else {
+            theme.button_disabled
+        };
+        draw_rounded_rect(
+            full,
+            case_x,
+            btn_y,
+            btn_size,
+            btn_size,
+            3.0 * scale,
+            case_bg.0,
+            case_bg.1,
+            case_bg.2,
+        );
+        let case_label = "Aa";
+        let case_w = measure_toolbar_text(case_label, scale * 0.65);
+        draw_toolbar_text(
+            full,
+            case_x + (btn_size - case_w) * 0.5,
+            btn_y + btn_size * 0.72,
+            case_label,
+            if case_sensitive { 255 } else { fg.0 },
+            if case_sensitive { 255 } else { fg.1 },
+            if case_sensitive { 255 } else { fg.2 },
+            scale * 0.65,
+        );
+
         // Next / previous match buttons to the left of close.
-        let next_x = close_x - btn_size - gap;
+        let next_x = case_x - btn_size - gap;
         let prev_x = next_x - btn_size - gap;
         let chev_s = btn_size * 0.35;
         let chev_cy = btn_y + btn_size * 0.5;
@@ -5753,10 +6079,17 @@ impl App {
         }
 
         let display_query = query.to_string();
+        let case_badge = if case_sensitive { " [Aa]" } else { "" };
         let mut label = if match_count == 0 {
-            format!("{} — No matches", display_query)
+            format!("{}{} — No matches", display_query, case_badge)
         } else {
-            format!("{} ({}/{})", display_query, current + 1, match_count)
+            format!(
+                "{}{} ({}/{})",
+                display_query,
+                case_badge,
+                current + 1,
+                match_count
+            )
         };
         // Trim from the left if the combined label overflows.
         while measure_toolbar_text(&label, scale) > max_label_w && label.len() > 1 {
@@ -6121,10 +6454,20 @@ impl App {
     }
 
     fn execute_context_menu_item(&mut self, item: &str) {
+        let is_address_bar = self
+            .context_menu
+            .as_ref()
+            .map(|m| m.address_bar)
+            .unwrap_or(false);
+        if is_address_bar {
+            self.execute_address_bar_context_menu_item(item);
+            return;
+        }
         match item {
             "Back" => self.go_back(),
             "Forward" => self.go_forward(),
             "Reload" => self.reload(),
+            "Stop" => self.stop_loading(),
             "Open Link" => {
                 if let Some(ref href) = self.context_menu.as_ref().and_then(|m| m.link_href.clone())
                 {
@@ -6213,8 +6556,171 @@ impl App {
             "Save Page As..." => {
                 self.save_current_page();
             }
+            "Cut" => {
+                if let Some(selected) = self.address_selection_text() {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(selected);
+                    }
+                    self.replace_address_selection("");
+                    self.button_hint = Some("Cut".to_string());
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.request_redraw();
+                }
+            }
+            "Copy" => {
+                let to_copy = if !self.selection.text.is_empty() {
+                    self.selection.text.clone()
+                } else {
+                    self.address_selection_text()
+                        .unwrap_or_else(|| self.address_text.clone())
+                };
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(to_copy);
+                }
+                if !self.selection.text.is_empty() {
+                    self.button_hint = Some("Copied selection".to_string());
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                } else {
+                    self.address_copy_hint_until =
+                        Some(Instant::now() + Duration::from_millis(1500));
+                }
+                self.request_redraw();
+            }
+            "Paste" => {
+                if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    let filtered: String =
+                        text.chars().filter(|c| *c >= ' ' && *c != '\x7f').collect();
+                    self.replace_address_selection(&filtered);
+                    self.address_all_selected = false;
+                }
+            }
+            "Paste and Go" => {
+                if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        self.address_text = text.clone();
+                        self.cursor_pos = self.address_text.len();
+                        self.address_all_selected = false;
+                        self.address_select_start = 0;
+                        self.address_select_end = 0;
+                        self.address_suggestions.clear();
+                        self.address_suggestion_index = None;
+                        let resolved = resolve_search_or_url(&self.settings, &self.address_text);
+                        self.address_focused = false;
+                        self.navigate(&resolved);
+                    }
+                }
+            }
+            "Select All" => {
+                self.address_all_selected = true;
+                self.address_select_start = 0;
+                self.address_select_end = self.address_text.len();
+                self.cursor_pos = self.address_text.len();
+                self.request_redraw();
+            }
             _ => {}
         }
+    }
+
+    fn execute_address_bar_context_menu_item(&mut self, item: &str) {
+        match item {
+            "Cut" => {
+                if let Some(selected) = self.address_selection_text() {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(selected);
+                    }
+                    self.replace_address_selection("");
+                    self.button_hint = Some("Cut".to_string());
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.request_redraw();
+                }
+            }
+            "Copy" => {
+                let to_copy = self
+                    .address_selection_text()
+                    .unwrap_or_else(|| self.address_text.clone());
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(to_copy);
+                }
+                self.address_copy_hint_until = Some(Instant::now() + Duration::from_millis(1500));
+                self.request_redraw();
+            }
+            "Paste" => {
+                if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    let filtered: String =
+                        text.chars().filter(|c| *c >= ' ' && *c != '\x7f').collect();
+                    self.replace_address_selection(&filtered);
+                    self.address_all_selected = false;
+                }
+            }
+            "Paste and Go" => {
+                if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        self.address_text = text.clone();
+                        self.cursor_pos = self.address_text.len();
+                        self.address_all_selected = false;
+                        self.address_select_start = 0;
+                        self.address_select_end = 0;
+                        self.address_suggestions.clear();
+                        self.address_suggestion_index = None;
+                        let resolved = resolve_search_or_url(&self.settings, &self.address_text);
+                        self.address_focused = false;
+                        self.navigate(&resolved);
+                    }
+                }
+            }
+            "Select All" => {
+                self.address_all_selected = true;
+                self.address_select_start = 0;
+                self.address_select_end = self.address_text.len();
+                self.cursor_pos = self.address_text.len();
+                self.request_redraw();
+            }
+            "Copy Page Address" => {
+                let url = self.current_url.clone();
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(url);
+                }
+                self.button_hint = Some("Copied page address".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                self.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    /// Return the currently selected address-bar text, if any.
+    fn address_selection_text(&self) -> Option<String> {
+        if self.address_all_selected {
+            Some(self.address_text.clone())
+        } else if self.address_select_start != self.address_select_end {
+            let start = self.address_select_start.min(self.address_select_end);
+            let end = self.address_select_start.max(self.address_select_end);
+            Some(self.address_text[start..end].to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Replace the current address-bar selection with the given text.
+    fn replace_address_selection(&mut self, replacement: &str) {
+        let (start, end) = if self.address_all_selected {
+            (0, self.address_text.len())
+        } else if self.address_select_start != self.address_select_end {
+            let start = self.address_select_start.min(self.address_select_end);
+            let end = self.address_select_start.max(self.address_select_end);
+            (start, end)
+        } else {
+            (self.cursor_pos, self.cursor_pos)
+        };
+        self.address_text.replace_range(start..end, replacement);
+        self.cursor_pos = start + replacement.len();
+        self.address_all_selected = false;
+        self.address_select_start = self.cursor_pos;
+        self.address_select_end = self.cursor_pos;
+        self.refresh_address_suggestions();
+        self.request_redraw();
     }
 
     fn add_bookmark_with_url(&mut self, url: &str, title: &str) {
@@ -6235,6 +6741,76 @@ impl App {
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             eprintln!("Failed to save bookmarks: {e}");
         }
+    }
+
+    /// Copy the current bookmarks as JSON to the clipboard for backup or migration.
+    fn export_bookmarks_to_clipboard(&mut self) {
+        let json = match serde_json::to_string_pretty(&self.bookmarks) {
+            Ok(j) => j,
+            Err(e) => {
+                self.button_hint = Some(format!("Export failed: {e}"));
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                self.request_redraw();
+                return;
+            }
+        };
+        if let Some(cb) = self.clipboard.as_mut() {
+            if let Err(e) = cb.set_text(json) {
+                self.button_hint = Some(format!("Clipboard failed: {e}"));
+            } else {
+                self.button_hint = Some(format!(
+                    "Exported {} bookmarks to clipboard",
+                    self.bookmarks.len()
+                ));
+            }
+        } else {
+            self.button_hint = Some("Clipboard unavailable".to_string());
+        }
+        self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+        self.request_redraw();
+    }
+
+    /// Import bookmarks from JSON on the clipboard, merging by URL.
+    fn import_bookmarks_from_clipboard(&mut self) {
+        let text = match self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+            Some(t) => t,
+            None => {
+                self.button_hint = Some("Clipboard unavailable".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                self.request_redraw();
+                return;
+            }
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.button_hint = Some("Clipboard empty".to_string());
+            self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+            self.request_redraw();
+            return;
+        }
+        match serde_json::from_str::<Vec<Bookmark>>(trimmed) {
+            Err(e) => {
+                self.button_hint = Some(format!("Import failed: {e}"));
+            }
+            Ok(items) => {
+                let mut imported = 0usize;
+                for b in items {
+                    if b.url.trim().is_empty() {
+                        continue;
+                    }
+                    self.bookmarks.retain(|x| x.url != b.url);
+                    self.bookmarks.push(b);
+                    imported += 1;
+                }
+                if let Err(e) = save_bookmarks(&self.bookmarks) {
+                    eprintln!("Failed to save imported bookmarks: {e}");
+                }
+                self.layout_dirty = true;
+                self.button_hint = Some(format!("Imported {imported} bookmarks"));
+            }
+        }
+        self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+        self.request_redraw();
     }
 
     fn bookmark_overflow_item_at(&self, phys_x: f32, phys_y: f32) -> Option<usize> {
@@ -6393,10 +6969,12 @@ impl App {
                 std::process::exit(0);
             }
             "Quit" => {
-                if let Some(ref w) = self.window {
-                    w.request_redraw();
+                if self.confirm_exit() {
+                    if let Some(ref w) = self.window {
+                        w.request_redraw();
+                    }
+                    std::process::exit(0);
                 }
-                std::process::exit(0);
             }
             "Add Bookmark" => {
                 self.add_bookmark();
@@ -6413,6 +6991,8 @@ impl App {
                 self.request_redraw();
             }
             "Show Bookmarks" => self.navigate("about:bookmarks"),
+            "Import Bookmarks" => self.import_bookmarks_from_clipboard(),
+            "Export Bookmarks" => self.export_bookmarks_to_clipboard(),
             "Clear Bookmarks" => self.clear_bookmarks(),
             "Undo" => {
                 // No undo stack yet; report that it is not available.
@@ -6421,6 +7001,7 @@ impl App {
             }
             "Show All History" => self.navigate("about:history"),
             "Clear History" => self.clear_history(),
+            "Reopen Closed Tab" => self.reopen_closed_tab(),
             "Settings" => self.navigate("about:settings"),
             "Downloads" => self.navigate("about:downloads"),
             "Developer Tools" => self.navigate("about:source"),
@@ -6458,6 +7039,15 @@ impl App {
                     self.button_hint = Some("Copied selection".to_string());
                     self.request_redraw();
                 }
+            }
+            "Copy Page Address" => {
+                let url = self.current_url.clone();
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(url);
+                }
+                self.button_hint = Some("Copied page address".to_string());
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                self.request_redraw();
             }
             "Cut" => {
                 if !self.selection.text.is_empty() {
@@ -6539,10 +7129,19 @@ impl App {
         if self.find_query.is_empty() {
             return;
         }
-        let query = self.find_query.to_lowercase();
+        let case_sensitive = self.find_case_sensitive;
+        let query = if case_sensitive {
+            self.find_query.clone()
+        } else {
+            self.find_query.to_lowercase()
+        };
         for fb in &self.flat_boxes {
             let Some(ref txt) = fb.text else { continue };
-            let lower = txt.to_lowercase();
+            let lower = if case_sensitive {
+                txt.clone()
+            } else {
+                txt.to_lowercase()
+            };
             let mut start = 0usize;
             while let Some(pos) = lower[start..].find(&query) {
                 let match_start = start + pos;
@@ -6763,7 +7362,9 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                event_loop.exit();
+                if self.confirm_exit() {
+                    event_loop.exit();
+                }
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();
@@ -7007,6 +7608,20 @@ impl ApplicationHandler for App {
                 if let Some((x, y)) = self.last_cursor {
                     self.handle_mouse_right_release(x, y);
                 }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Back,
+                ..
+            } => {
+                self.go_back();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Forward,
+                ..
+            } => {
+                self.go_forward();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -7658,6 +8273,31 @@ fn draw_star_icon(
     }
 }
 
+fn draw_clear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: (u8, u8, u8)) {
+    let mut pb = PathBuilder::new();
+    let offset = r * 0.7;
+    pb.move_to(cx - offset, cy - offset);
+    pb.line_to(cx + offset, cy + offset);
+    pb.move_to(cx + offset, cy - offset);
+    pb.line_to(cx - offset, cy + offset);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(color.0, color.1, color.2, 255));
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &tiny_skia::Stroke {
+                width: 1.5,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                dash: None,
+                miter_limit: 4.0,
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
 fn draw_address_bar(
     pixmap: &mut Pixmap,
     x: f32,
@@ -7729,8 +8369,17 @@ fn draw_address_bar(
     draw_rounded_rect(pixmap, x, y, w, h, radius, bg_col.0, bg_col.1, bg_col.2);
 
     let text_x = x + pad + icon_w;
-    let max_text_w =
-        w - icon_w - pad * 2.0 - ADDR_BAR_STAR_SIZE * scale - ADDR_BAR_STAR_MARGIN * scale;
+    let clear_w = if focused && !text.is_empty() {
+        (ADDR_BAR_CLEAR_SIZE + ADDR_BAR_CLEAR_MARGIN) * scale
+    } else {
+        0.0
+    };
+    let max_text_w = w
+        - icon_w
+        - pad * 2.0
+        - ADDR_BAR_STAR_SIZE * scale
+        - ADDR_BAR_STAR_MARGIN * scale
+        - clear_w;
 
     let mut display_text = text;
     while measure_toolbar_text(display_text, scale) > max_text_w && display_text.len() > 1 {
@@ -7870,10 +8519,21 @@ fn draw_address_bar(
         );
     }
 
-    // Draw bookmark star on the right side of the address bar.
+    // Compute star geometry first so the clear button can sit beside it.
     let star_r = ADDR_BAR_STAR_SIZE * scale * 0.5;
     let star_cx = x + w - ADDR_BAR_STAR_MARGIN * scale - star_r;
     let star_cy = y + h * 0.5;
+
+    // Draw clear (X) button when focused and text is present.
+    if focused && !text.is_empty() {
+        let clear_r = ADDR_BAR_CLEAR_SIZE * scale * 0.5;
+        let clear_cx = star_cx - star_r - ADDR_BAR_CLEAR_MARGIN * scale - clear_r;
+        let clear_cy = y + h * 0.5;
+        let clear_color = theme.chrome_fg;
+        draw_clear_icon(pixmap, clear_cx, clear_cy, clear_r, clear_color);
+    }
+
+    // Draw bookmark star on the right side of the address bar.
     let star_color = if bookmarked {
         theme.accent
     } else {
@@ -8579,7 +9239,6 @@ const MENU_BAR: &[MenuItem<'static>] = &[
         &[
             MenuItem::Item("New Tab", Some("Ctrl+T"), false, false),
             MenuItem::Item("New Window", Some("Ctrl+N"), false, false),
-            MenuItem::Item("New Window", Some("Ctrl+Shift+N"), false, false),
             MenuItem::Item("Open Location...", Some("Ctrl+L"), false, false),
             MenuItem::Item("Save Page As...", None, false, false),
             MenuItem::Item("Close Window", Some("Ctrl+W"), true, false),
@@ -8593,7 +9252,8 @@ const MENU_BAR: &[MenuItem<'static>] = &[
             MenuItem::Item("Cut", Some("Ctrl+X"), false, false),
             MenuItem::Item("Copy", Some("Ctrl+C"), false, false),
             MenuItem::Item("Paste", Some("Ctrl+V"), false, false),
-            MenuItem::Item("Select All", Some("Ctrl+A"), true, false),
+            MenuItem::Item("Select All", Some("Ctrl+A"), false, false),
+            MenuItem::Item("Copy Page Address", None, true, false),
         ],
     ),
     MenuItem::Submenu(
@@ -8606,7 +9266,7 @@ const MENU_BAR: &[MenuItem<'static>] = &[
             MenuItem::Item("Light", None, false, false),
             MenuItem::Item("Dark", None, false, false),
             MenuItem::Item("System", None, true, false),
-            MenuItem::Item("Toggle Theme", Some("Ctrl+Shift+T"), true, false),
+            MenuItem::Item("Toggle Theme", None, true, false),
             MenuItem::Item("Zoom In", Some("Ctrl++"), false, false),
             MenuItem::Item("Zoom Out", Some("Ctrl+-"), false, false),
             MenuItem::Item("Reset Zoom", Some("Ctrl+0"), true, false),
@@ -8618,6 +9278,7 @@ const MENU_BAR: &[MenuItem<'static>] = &[
         &[
             MenuItem::Item("Back", Some("Alt+Left"), false, false),
             MenuItem::Item("Forward", Some("Alt+Right"), false, false),
+            MenuItem::Item("Reopen Closed Tab", Some("Ctrl+Shift+T"), true, false),
             MenuItem::Item("Show All History", Some("Ctrl+H"), false, false),
             MenuItem::Item("Clear History", None, true, false),
         ],
@@ -8627,7 +9288,9 @@ const MENU_BAR: &[MenuItem<'static>] = &[
         &[
             MenuItem::Item("Add Bookmark", Some("Ctrl+D"), false, false),
             MenuItem::Item("Use Current Page as Homepage", None, false, false),
-            MenuItem::Item("Show Bookmarks", None, false, false),
+            MenuItem::Item("Show Bookmarks", Some("Ctrl+Shift+O"), false, false),
+            MenuItem::Item("Import Bookmarks", None, false, false),
+            MenuItem::Item("Export Bookmarks", None, true, false),
             MenuItem::Item("Clear Bookmarks", None, true, false),
         ],
     ),

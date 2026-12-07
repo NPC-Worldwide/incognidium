@@ -53,6 +53,8 @@ pub struct Settings {
     pub downloads_dir: Option<String>,
     #[serde(default)]
     pub startup_behavior: StartupBehavior,
+    #[serde(default = "default_zoom_default")]
+    pub default_zoom: f32,
 }
 
 impl Default for Settings {
@@ -72,8 +74,13 @@ impl Default for Settings {
             show_bookmarks_bar: false,
             downloads_dir: None,
             startup_behavior: StartupBehavior::default(),
+            default_zoom: default_zoom_default(),
         }
     }
+}
+
+fn default_zoom_default() -> f32 {
+    1.0
 }
 
 /// One history visit.
