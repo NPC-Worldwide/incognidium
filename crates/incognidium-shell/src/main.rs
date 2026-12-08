@@ -20,9 +20,10 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 
 use incognidium_chrome::{
-    build_error_page, build_local_page, load_bookmarks, load_history, load_settings,
-    reset_settings_to_defaults, save_bookmarks, save_history, save_settings, Bookmark,
-    HistoryEntry, Settings, StartupBehavior, Theme, ThemeName,
+    bookmark_folder_name, build_error_page, build_local_page, folder_url, is_bookmark_folder,
+    load_bookmarks, load_history, load_settings, new_folder_bookmark, reset_settings_to_defaults,
+    save_bookmarks, save_history, save_settings, Bookmark, HistoryEntry, Settings, StartupBehavior,
+    Theme, ThemeName,
 };
 use incognidium_css::parse_css;
 use incognidium_html::parse_html;
@@ -454,15 +455,19 @@ struct App {
     bookmark_hit_rects: Vec<(String, f32, f32, f32, f32)>,
     bookmark_overflow_menu: Option<BookmarkOverflowMenu>,
     bookmark_folder_menu: Option<BookmarkFolderMenu>,
+
+    // Pending confirmation URL for bookmark deletion from the context menu.
+    bookmark_delete_confirm_url: Option<String>,
 }
 
 /// A right-click context menu shown over the page or address bar.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum ContextMenuItem {
     Item(&'static str),
     Separator,
 }
 
+#[derive(Clone, PartialEq)]
 struct ContextMenu {
     x: f32,
     y: f32,
@@ -474,6 +479,10 @@ struct ContextMenu {
     image_src: Option<String>,
     /// True when this menu belongs to the address bar rather than the page.
     address_bar: bool,
+    /// URL of the bookmark under the cursor for bookmark-bar context menus.
+    bookmark_url: Option<String>,
+    /// Folder name for folder pills on the bookmark bar.
+    bookmark_folder: Option<String>,
 }
 
 /// Dropdown menu shown when the bookmarks bar overflows.
@@ -638,6 +647,7 @@ impl App {
             bookmark_hit_rects: Vec::new(),
             bookmark_overflow_menu: None,
             bookmark_folder_menu: None,
+            bookmark_delete_confirm_url: None,
         };
         app.refresh_history_menu_items();
         app.refresh_bookmark_menu_items();
@@ -705,6 +715,7 @@ impl App {
     }
 
     fn navigate(&mut self, url_input: &str) {
+        self.bookmark_delete_confirm_url = None;
         let url_str = url_input.to_string();
         // Remember the current page as a recently closed tab before leaving it,
         // unless the caller is reusing navigate() for an in-place refresh.
@@ -1503,6 +1514,60 @@ impl App {
                         }
                     } else {
                         self.button_hint = Some("Import failed: no data".to_string());
+                    }
+                    render_url = "about:bookmarks".to_string();
+                }
+                if qs.split('&').any(|p| p == "new_folder=1") {
+                    let base_name = "New Folder";
+                    let mut name = base_name.to_string();
+                    let mut suffix = 1;
+                    while self.bookmarks.iter().any(|b| {
+                        is_bookmark_folder(&b.url)
+                            && bookmark_folder_name(&b.url).as_deref() == Some(name.as_str())
+                    }) {
+                        suffix += 1;
+                        name = format!("{} ({})", base_name, suffix);
+                    }
+                    self.bookmarks.push(new_folder_bookmark(&name));
+                    if let Err(e) = save_bookmarks(&self.bookmarks) {
+                        eprintln!("Failed to save new folder: {e}");
+                    }
+                    self.refresh_bookmark_menu_items();
+                    self.button_hint = Some(format!("Created folder: {name}"));
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    render_url = format!(
+                        "about:bookmarks?edit={}",
+                        urlencoding::encode(&folder_url(&name))
+                    );
+                }
+                if params.get("save_folder").map(|s| s == "1").unwrap_or(false) {
+                    if let (Some(old_folder), Some(new_title)) =
+                        (params.get("old_folder"), params.get("new_folder_title"))
+                    {
+                        let new_title = new_title.trim();
+                        if !new_title.is_empty() && new_title != old_folder.as_str() {
+                            let old_url = folder_url(old_folder);
+                            let new_url = folder_url(new_title);
+                            let mut changed = false;
+                            for b in self.bookmarks.iter_mut() {
+                                if b.url == old_url {
+                                    b.url = new_url.clone();
+                                    b.title = new_title.to_string();
+                                    changed = true;
+                                }
+                                if b.folder.as_deref() == Some(old_folder.as_str()) {
+                                    b.folder = Some(new_title.to_string());
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                if let Err(e) = save_bookmarks(&self.bookmarks) {
+                                    eprintln!("Failed to save folder rename: {e}");
+                                }
+                                self.refresh_bookmark_menu_items();
+                                self.button_hint = Some("Folder updated".to_string());
+                            }
+                        }
                     }
                     render_url = "about:bookmarks".to_string();
                 }
@@ -2420,21 +2485,45 @@ impl App {
                 .max(left_margin + overflow_btn_w + gap);
 
             // Group bookmarks by folder so each folder occupies a single pill.
+            // Folder placeholder entries (special about:bookmarks?folder= URLs) are
+            // also shown as their own pill, even when empty, so users can organize
+            // bookmarks into them later.
             #[derive(Clone)]
             struct BbGroup<'a> {
-                folder: Option<&'a str>,
+                folder: Option<String>,
                 bookmarks: Vec<&'a Bookmark>,
                 first_idx: usize,
             }
             let mut groups: Vec<BbGroup> = Vec::new();
+            let mut seen_folders: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (idx, b) in self.bookmarks.iter().enumerate() {
+                if is_bookmark_folder(&b.url) {
+                    if let Some(name) = bookmark_folder_name(&b.url) {
+                        let folder = name.trim().to_string();
+                        if !folder.is_empty() && !seen_folders.contains(&folder) {
+                            seen_folders.insert(folder.clone());
+                            groups.push(BbGroup {
+                                folder: Some(folder),
+                                bookmarks: vec![b],
+                                first_idx: idx,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if let Some(ref f) = b.folder {
-                    let folder = f.trim();
+                    let folder = f.trim().to_string();
                     if !folder.is_empty() {
-                        if let Some(g) = groups.iter_mut().find(|g| g.folder == Some(folder)) {
+                        if let Some(g) = groups
+                            .iter_mut()
+                            .find(|g| g.folder.as_deref() == Some(folder.as_str()))
+                        {
                             g.bookmarks.push(b);
+                            g.first_idx = g.first_idx.min(idx);
                             continue;
                         }
+                        seen_folders.insert(folder.clone());
                         groups.push(BbGroup {
                             folder: Some(folder),
                             bookmarks: vec![b],
@@ -2449,10 +2538,9 @@ impl App {
                     first_idx: idx,
                 });
             }
-
             for (i, group) in groups.iter().enumerate() {
-                let title = if let Some(folder) = group.folder {
-                    folder.to_string()
+                let title = if let Some(ref folder) = group.folder {
+                    folder.clone()
                 } else {
                     let b = group.bookmarks[0];
                     if b.title.is_empty() {
@@ -2544,8 +2632,8 @@ impl App {
                         text_scale * 0.7,
                     );
                 }
-                let url = if let Some(folder) = group.folder {
-                    format!("about:bookmarks?folder={}", urlencoding::encode(folder))
+                let url = if let Some(ref folder) = group.folder {
+                    folder_url(folder)
                 } else {
                     group.bookmarks[0].url.clone()
                 };
@@ -3112,6 +3200,7 @@ impl App {
 
         // Dismiss a context menu on left press without starting a selection.
         if self.context_menu.take().is_some() {
+            self.bookmark_delete_confirm_url = None;
             self.request_redraw();
             return;
         }
@@ -3385,6 +3474,7 @@ impl App {
 
         // If a context menu is already open, dismiss it.
         if self.context_menu.take().is_some() {
+            self.bookmark_delete_confirm_url = None;
             self.request_redraw();
             return;
         }
@@ -3406,6 +3496,74 @@ impl App {
             if !inside {
                 self.bookmark_folder_menu = None;
                 self.request_redraw();
+            }
+        }
+
+        // Bookmark bar right-click shows a tailored context menu.
+        if self.bookmarks_bar_visible() {
+            let toolbar_bottom = (MENU_BAR_HEIGHT + TOOLBAR_HEIGHT) as f32;
+            let bb_bottom = toolbar_bottom + self.bookmarks_bar_height() as f32;
+            if logical_y >= toolbar_bottom && logical_y <= bb_bottom {
+                for (url, bx, by, bw, bh) in &self.bookmark_hit_rects {
+                    if url.is_empty() {
+                        continue; // overflow chevron has its own handling
+                    }
+                    if phys_x >= *bx && phys_x <= bx + bw && phys_y >= *by && phys_y <= by + bh {
+                        let is_folder = url.starts_with("about:bookmarks?folder=");
+                        let decoded_folder = if is_folder {
+                            self.decode_bookmark_folder_url(url)
+                        } else {
+                            None
+                        };
+                        let items = if is_folder {
+                            if decoded_folder.is_some() {
+                                vec![
+                                    ContextMenuItem::Item("New Folder"),
+                                    ContextMenuItem::Separator,
+                                    ContextMenuItem::Item("Show Folder in Bookmarks"),
+                                    ContextMenuItem::Separator,
+                                    ContextMenuItem::Item("Show Bookmarks"),
+                                ]
+                            } else {
+                                vec![
+                                    ContextMenuItem::Item("New Folder"),
+                                    ContextMenuItem::Separator,
+                                    ContextMenuItem::Item("Show Bookmarks"),
+                                ]
+                            }
+                        } else {
+                            vec![
+                                ContextMenuItem::Item("Open"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::Item("Edit"),
+                                ContextMenuItem::Item("Copy URL"),
+                                ContextMenuItem::Item("Delete"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::Item("New Folder"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::Item("Show Bookmarks"),
+                            ]
+                        };
+                        self.bookmark_overflow_menu = None;
+                        self.bookmark_folder_menu = None;
+                        self.context_menu = Some(ContextMenu {
+                            x: phys_x,
+                            y: phys_y,
+                            items,
+                            hover: None,
+                            link_href: None,
+                            link_node_id: None,
+                            link_text: None,
+                            image_src: None,
+                            address_bar: false,
+                            bookmark_url: if is_folder { None } else { Some(url.clone()) },
+                            bookmark_folder: if is_folder { decoded_folder } else { None },
+                        });
+                        self.bookmark_delete_confirm_url = None;
+                        self.request_redraw();
+                        return;
+                    }
+                }
             }
         }
 
@@ -3434,6 +3592,8 @@ impl App {
                 link_text: None,
                 image_src: None,
                 address_bar: true,
+                bookmark_url: None,
+                bookmark_folder: None,
             });
             self.request_redraw();
             return;
@@ -3514,6 +3674,8 @@ impl App {
             link_text,
             image_src,
             address_bar: false,
+            bookmark_url: None,
+            bookmark_folder: None,
         });
         self.request_redraw();
     }
@@ -3563,6 +3725,7 @@ impl App {
             return;
         }
         self.context_menu = None;
+        self.bookmark_delete_confirm_url = None;
         // Close an open bookmarks overflow dropdown when clicking outside it.
         if let Some((dx, dy, dw, dh)) = self.bookmark_overflow_dropdown_rect() {
             let px = phys_x;
@@ -5823,6 +5986,25 @@ impl App {
         self.request_redraw();
     }
 
+    fn clear_recent_history(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now.saturating_sub(3600);
+        self.history_entries.retain(|e| e.visited_at < cutoff);
+        if let Err(e) = save_history(&self.history_entries) {
+            eprintln!("Failed to save history: {e}");
+        }
+        self.refresh_history_menu_items();
+        self.button_hint = Some("Last hour of history cleared".to_string());
+        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+        if self.current_url.starts_with("about:history") {
+            self.navigate("about:history");
+        }
+        self.request_redraw();
+    }
+
     fn record_closed_tab(&mut self) {
         if self.current_url.starts_with("about:") {
             return;
@@ -6012,6 +6194,7 @@ impl App {
             }
             Key::Named(NamedKey::Escape) if self.context_menu.is_some() => {
                 self.context_menu = None;
+                self.bookmark_delete_confirm_url = None;
                 self.request_redraw();
                 true
             }
@@ -8264,6 +8447,96 @@ impl App {
                 self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 self.request_redraw();
             }
+            "Open" => {
+                if let Some(ref url) = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.bookmark_url.clone())
+                {
+                    self.navigate(url);
+                }
+            }
+            "Edit" => {
+                if let Some(ref url) = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.bookmark_url.clone())
+                {
+                    self.navigate(&format!(
+                        "about:bookmarks?edit={}",
+                        urlencoding::encode(url)
+                    ));
+                }
+            }
+            "Copy URL" => {
+                if let Some(ref url) = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.bookmark_url.clone())
+                {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(url.clone());
+                    }
+                    self.button_hint = Some("Bookmark URL copied".to_string());
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.request_redraw();
+                }
+            }
+            "Delete" => {
+                if let Some(ref url) = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.bookmark_url.clone())
+                {
+                    if self.bookmark_delete_confirm_url.as_deref() == Some(url.as_str()) {
+                        self.bookmark_delete_confirm_url = None;
+                        self.remove_bookmark_by_url(url);
+                    } else {
+                        self.bookmark_delete_confirm_url = Some(url.clone());
+                        self.button_hint = Some("Click Delete again to confirm".to_string());
+                        self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                        self.request_redraw();
+                    }
+                }
+            }
+            "Show Bookmarks" => {
+                self.navigate("about:bookmarks");
+            }
+            "Show Folder in Bookmarks" => {
+                if let Some(ref folder) = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.bookmark_folder.clone())
+                {
+                    self.navigate(&format!(
+                        "about:bookmarks?folder={}",
+                        urlencoding::encode(folder)
+                    ));
+                }
+            }
+            "New Folder" => {
+                let base_name = "New Folder";
+                let mut name = base_name.to_string();
+                let mut suffix = 1;
+                while self.bookmarks.iter().any(|b| {
+                    is_bookmark_folder(&b.url)
+                        && bookmark_folder_name(&b.url).as_deref() == Some(name.as_str())
+                }) {
+                    suffix += 1;
+                    name = format!("{} ({})", base_name, suffix);
+                }
+                self.bookmarks.push(new_folder_bookmark(&name));
+                if let Err(e) = save_bookmarks(&self.bookmarks) {
+                    eprintln!("Failed to save new folder: {e}");
+                }
+                self.refresh_bookmark_menu_items();
+                self.button_hint = Some(format!("Created folder: {name}"));
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                self.navigate(&format!(
+                    "about:bookmarks?edit={}",
+                    urlencoding::encode(&folder_url(&name))
+                ));
+            }
             "Save Page As..." => {
                 self.save_current_page();
             }
@@ -8523,19 +8796,20 @@ impl App {
     /// Rebuild the cached bookmark menu tree shown in the Bookmarks dropdown.
     ///
     /// Folders become submenus; uncategorized bookmarks are listed directly.
-    /// Each item carries an internal path tag so clicks can open submenus or
-    /// navigate without relying on labels.
+    /// Folder placeholder entries are included as submenus even when empty so
+    /// they remain accessible from the menu bar.
     fn refresh_bookmark_menu_items(&mut self) {
         const MAX_RECENT: usize = 10;
         let mut root: Vec<MenuItem<'static>> = Vec::new();
 
         // Collect recent uncategorized bookmarks for the top level.
         for b in self.bookmarks.iter().rev().take(MAX_RECENT) {
-            if b.folder
-                .as_deref()
-                .map(|f| f.trim())
-                .unwrap_or("")
-                .is_empty()
+            if !is_bookmark_folder(&b.url)
+                && b.folder
+                    .as_deref()
+                    .map(|f| f.trim())
+                    .unwrap_or("")
+                    .is_empty()
             {
                 let url = Self::leak_string(b.url.clone());
                 let title_raw = b.title.trim();
@@ -8549,20 +8823,28 @@ impl App {
         }
 
         // Collect folders in the order they first appear among recent bookmarks.
-        let mut seen_folders: Vec<&str> = Vec::new();
+        let mut seen_folders: Vec<String> = Vec::new();
         for b in self.bookmarks.iter().rev().take(MAX_RECENT) {
-            let folder = b.folder.as_deref().map(|f| f.trim()).unwrap_or("");
-            if folder.is_empty() {
-                continue;
-            }
+            let folder_opt: Option<String> = if is_bookmark_folder(&b.url) {
+                bookmark_folder_name(&b.url)
+            } else {
+                b.folder.as_ref().map(|f| f.trim().to_string())
+            };
+            let folder = match folder_opt {
+                Some(ref f) if !f.is_empty() => f.clone(),
+                _ => continue,
+            };
             if seen_folders.contains(&folder) {
                 continue;
             }
-            seen_folders.push(folder);
+            seen_folders.push(folder.clone());
 
             let mut children: Vec<MenuItem<'static>> = Vec::new();
             for fb in self.bookmarks.iter().rev() {
-                if fb.folder.as_deref().map(|f| f.trim()).unwrap_or("") == folder {
+                if is_bookmark_folder(&fb.url) {
+                    continue;
+                }
+                if fb.folder.as_deref().map(|f| f.trim()).unwrap_or("") == folder.as_str() {
                     let url = Self::leak_string(fb.url.clone());
                     let title_raw = fb.title.trim();
                     let title = if title_raw.is_empty() {
@@ -8573,10 +8855,8 @@ impl App {
                     children.push(MenuItem::Item(url, None, false, false, Some(title)));
                 }
             }
-            if !children.is_empty() {
-                let label = Self::leak_string(Self::truncate_display(folder, 60).to_string());
-                root.push(MenuItem::Submenu(label, Self::leak_menu_slice(children)));
-            }
+            let label = Self::leak_string(Self::truncate_display(&folder, 60).to_string());
+            root.push(MenuItem::Submenu(label, Self::leak_menu_slice(children)));
         }
 
         if let Some(last) = root.last_mut() {
@@ -8586,7 +8866,6 @@ impl App {
         }
         self.bookmark_menu_items = root;
     }
-
     fn leak_menu_slice(items: Vec<MenuItem<'static>>) -> &'static [MenuItem<'static>] {
         let boxed: Box<[MenuItem<'static>]> = items.into_boxed_slice();
         Box::leak(boxed)
@@ -8740,6 +9019,29 @@ impl App {
             eprintln!("Failed to save bookmarks: {e}");
         }
         self.refresh_bookmark_menu_items();
+    }
+
+    /// Decode the folder name from a bookmark-bar folder pill URL.
+    fn decode_bookmark_folder_url(&self, url: &str) -> Option<String> {
+        let encoded = url.strip_prefix("about:bookmarks?folder=")?;
+        urlencoding::decode(encoded).ok().map(|s| s.into_owned())
+    }
+
+    /// Remove all bookmarks matching `url`, persist, and refresh UI state.
+    fn remove_bookmark_by_url(&mut self, url: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| b.url != url);
+        let removed = self.bookmarks.len() != before;
+        if removed {
+            if let Err(e) = save_bookmarks(&self.bookmarks) {
+                eprintln!("Failed to save bookmarks: {e}");
+            }
+            self.refresh_bookmark_menu_items();
+            self.button_hint = Some("Bookmark removed".to_string());
+            self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+            self.request_redraw();
+        }
+        removed
     }
 
     /// Copy the current bookmarks as JSON to the clipboard for backup or migration.
@@ -9060,6 +9362,7 @@ impl App {
                 self.request_redraw();
             }
             "Show All History" => self.navigate("about:history"),
+            "Clear Recent History" => self.clear_recent_history(),
             "Clear History" => self.clear_history(),
             "Reopen Closed Tab" => self.reopen_closed_tab(),
             "Settings" => self.navigate("about:settings"),
@@ -10589,6 +10892,20 @@ fn draw_clear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: (u8, u8
         );
     }
 }
+/// Return a display-friendly slice of `url` for the unfocused secure address bar.
+/// For HTTPS URLs the protocol and an optional `www.` prefix are stripped so
+/// only the hostname and path remain. Non-HTTPS URLs are returned unchanged.
+fn simplify_secure_url(url: &str) -> &str {
+    let mut s = url;
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest;
+    }
+    if s.starts_with("www.") {
+        s = &s[4..];
+    }
+    s
+}
+
 fn draw_address_bar(
     pixmap: &mut Pixmap,
     x: f32,
@@ -10672,7 +10989,11 @@ fn draw_address_bar(
         - ADDR_BAR_STAR_MARGIN * scale
         - clear_w;
 
-    let mut display_text = text;
+    let mut display_text = if !focused && matches!(security_scheme, SecurityScheme::Secure) {
+        simplify_secure_url(text)
+    } else {
+        text
+    };
     while measure_toolbar_text(display_text, scale) > max_text_w && display_text.len() > 1 {
         display_text = &display_text[1..];
     }
@@ -11593,6 +11914,7 @@ const MENU_BAR: &[MenuItem<'static>] = &[
             mi("Forward", Some("Alt+Right"), false, false),
             mi("Reopen Closed Tab", Some("Ctrl+Shift+T"), true, false),
             mi("Show All History", Some("Ctrl+H"), false, false),
+            mi("Clear Recent History", None, false, false),
             mi("Clear History", None, true, false),
         ],
     ),

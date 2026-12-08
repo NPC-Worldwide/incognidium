@@ -62,6 +62,10 @@ pub use about::{
     build_about_page, build_bookmarks_page, build_history_page, build_home_page, build_local_page,
     build_settings_page, build_shortcuts_page, build_source_page,
 };
+pub use bookmarks::{
+    bookmark_folder_name, folder_url, is_bookmark_folder, is_empty_folder, new_folder_bookmark,
+    FOLDER_URL_PREFIX,
+};
 pub use bookmarks::{load_bookmarks, save_bookmarks};
 pub use history::{load_history, save_history};
 pub use persistence::{

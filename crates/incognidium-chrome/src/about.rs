@@ -1,3 +1,4 @@
+use crate::bookmarks::{bookmark_folder_name, is_bookmark_folder};
 use crate::persistence::{Bookmark, HistoryEntry, Settings, StartupBehavior, UserData};
 use crate::theme::{Theme, ThemeName};
 
@@ -36,14 +37,21 @@ fn value_label(name: &ThemeName) -> &'static str {
     }
 }
 
-fn option_yes_no(value: bool, name: &str) -> String {
-    let yes_sel = if value { " selected" } else { "" };
-    let no_sel = if value { "" } else { " selected" };
+fn checkbox_setting(id: &str, label: &str, checked: bool, note: &str) -> String {
+    let checked_attr = if checked { " checked" } else { "" };
     format!(
-        r#"<option value="true"{}>Yes</option><option value="false"{}>No</option>"#,
-        yes_sel, no_sel
+        r#"<div class="form-row checkbox-row">
+<label class="checkbox-label" for="{id}">
+<input type="checkbox" id="{id}" name="{id}" value="true" class="checkbox-input"{checked_attr}>
+<span class="checkbox-text">{label}</span>
+</label>
+<p class="note">{note}</p>
+</div>"#,
+        id = html_escape(id),
+        label = html_escape(label),
+        checked_attr = checked_attr,
+        note = html_escape(note),
     )
-    .replace("NAME", name)
 }
 
 fn history_section_label(now_days: i64, then_days: i64) -> &'static str {
@@ -282,16 +290,32 @@ pub fn build_home_page(
     let search_url = html_escape(&settings.search_engine_url);
     let home_url = html_escape(&settings.homepage);
     let theme_css = theme.css_variables();
-    let mut bm_folders: Vec<(&str, Vec<&Bookmark>)> = Vec::new();
+    let mut bm_folders: Vec<(String, Vec<&Bookmark>)> = Vec::new();
     let mut bm_uncategorized: Vec<&Bookmark> = Vec::new();
+    let mut seen_folder_placeholders: Vec<String> = Vec::new();
     for bm in bookmarks.iter().rev().take(10) {
+        if is_bookmark_folder(&bm.url) {
+            if let Some(name) = bookmark_folder_name(&bm.url) {
+                let name = name.trim().to_string();
+                if !name.is_empty() && !seen_folder_placeholders.contains(&name) {
+                    seen_folder_placeholders.push(name.clone());
+                    if let Some(pos) = bm_folders.iter().position(|(f, _)| f == &name) {
+                        // The placeholder already has a populated folder group; keep it.
+                        let _ = pos;
+                    } else {
+                        bm_folders.push((name, Vec::new()));
+                    }
+                }
+            }
+            continue;
+        }
         let folder = bm.folder.as_deref().unwrap_or("").trim();
         if folder.is_empty() {
             bm_uncategorized.push(bm);
-        } else if let Some(pos) = bm_folders.iter().position(|(f, _)| *f == folder) {
+        } else if let Some(pos) = bm_folders.iter().position(|(f, _)| f == folder) {
             bm_folders[pos].1.push(bm);
         } else {
-            bm_folders.push((folder, vec![bm]));
+            bm_folders.push((folder.to_string(), vec![bm]));
         }
     }
     let mut bm_items = String::new();
@@ -307,9 +331,14 @@ pub fn build_home_page(
                 )
             })
             .collect();
+        let folder_empty_hint = if items.is_empty() {
+            " <em>(empty folder)</em>"
+        } else {
+            ""
+        };
         bm_items.push_str(&format!(
-            r#"<div class="bookmark-folder-group"><h3>{}</h3><ul>{}</ul></div>"#,
-            escaped_folder, links
+            r#"<div class="bookmark-folder-group"><h3>{}{}</h3><ul>{}</ul></div>"#,
+            escaped_folder, folder_empty_hint, links
         ));
     }
     for bm in bm_uncategorized.iter() {
@@ -477,6 +506,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
   }});
 }})();
 </script>
+
 </body>
 </html>"#,
         theme_css,
@@ -546,6 +576,58 @@ a {{ color: var(--link); }}
 
 pub fn build_settings_page(settings: &Settings, theme: &Theme, banner: Option<&str>) -> String {
     let search = html_escape(&settings.search_engine_url);
+    #[derive(Debug, PartialEq)]
+    struct SearchPreset {
+        value: &'static str,
+        label: &'static str,
+        template: &'static str,
+    }
+    let search_presets = [
+        SearchPreset {
+            value: "duckduckgo",
+            label: "DuckDuckGo",
+            template: "https://duckduckgo.com/?q=%s",
+        },
+        SearchPreset {
+            value: "google",
+            label: "Google",
+            template: "https://www.google.com/search?q=%s",
+        },
+        SearchPreset {
+            value: "bing",
+            label: "Bing",
+            template: "https://www.bing.com/search?q=%s",
+        },
+    ];
+    let selected_preset_value = search_presets
+        .iter()
+        .find(|p| settings.search_engine_url == p.template)
+        .map(|p| p.value)
+        .unwrap_or("custom");
+    let preset_options: String = search_presets
+        .iter()
+        .map(|p| {
+            let selected = if selected_preset_value == p.value {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                r#"<option value="{}"{}>{}</option>"#,
+                p.value, selected, p.label
+            )
+        })
+        .collect();
+    let custom_selected = if selected_preset_value == "custom" {
+        " selected"
+    } else {
+        ""
+    };
+    let search_url_hidden_class = if selected_preset_value == "custom" {
+        ""
+    } else {
+        " search-url-hidden"
+    };
 
     let home = html_escape(&settings.homepage);
     let theme_css = theme.css_variables();
@@ -570,9 +652,24 @@ pub fn build_settings_page(settings: &Settings, theme: &Theme, banner: Option<&s
     let saved_banner = banner
         .map(|msg| format!(r#"<p class="saved">{}</p>"#, html_escape(msg)))
         .unwrap_or_default();
-    let hints_opt = option_yes_no(settings.show_toolbar_hints, "show_toolbar_hints");
-    let bookmarks_bar_opt = option_yes_no(settings.show_bookmarks_bar, "show_bookmarks_bar");
-    let status_bar_opt = option_yes_no(settings.show_status_bar, "show_status_bar");
+    let hints_checkbox = checkbox_setting(
+        "show_toolbar_hints",
+        "Show toolbar hints",
+        settings.show_toolbar_hints,
+        "Show a short description in the status bar when hovering toolbar buttons.",
+    );
+    let bookmarks_bar_checkbox = checkbox_setting(
+        "show_bookmarks_bar",
+        "Show bookmarks bar",
+        settings.show_bookmarks_bar,
+        "Display the bookmarks bar below the toolbar for quick access.",
+    );
+    let status_bar_checkbox = checkbox_setting(
+        "show_status_bar",
+        "Show status bar",
+        settings.show_status_bar,
+        "Display the status bar at the bottom of the window.",
+    );
     let default_zoom = settings.default_zoom;
     let default_zoom_opt = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         .iter()
@@ -603,8 +700,12 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 .container {{ max-width: 720px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 .form-row {{ margin-bottom: 16px; }}
+.checkbox-row .checkbox-label {{ display: flex; align-items: center; cursor: pointer; }}
+.checkbox-input {{ width: 18px; height: 18px; margin-right: 10px; accent-color: var(--accent); }}
+.checkbox-text {{ font-weight: bold; color: var(--fg); }}
 label {{ display: block; font-weight: bold; margin-bottom: 6px; color: var(--fg); }}
 input[type="text"], select {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.search-url-hidden {{ display: none; }}
 button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: #fff; border: none; border-radius: 4px; cursor: pointer; }}
 .note {{ color: var(--muted); font-size: 13px; margin-top: 8px; }}
 .saved {{ background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; }}
@@ -641,9 +742,16 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <p class="no-results" id="settings-no-results">No settings match your search.</p>
 <form method="GET" action="about:settings/set">
 <div class="form-row">
+<label for="search_engine_preset">Search engine preset</label>
+<select id="search_engine_preset" name="search_engine_preset">
+{preset_options}
+<option value="custom"{custom_selected}>Custom</option>
+</select>
+</div>
+<div class="form-row">
 <label for="search_engine_url">Search engine URL</label>
-<input type="text" id="search_engine_url" name="search_engine_url" value="{search}">
-<p class="note">Use %s as a placeholder for the query text. Example: https://example.com/search?q=%s</p>
+<input type="text" id="search_engine_url" name="search_engine_url" value="{search}" class="search-url-input{search_url_hidden_class}">
+<p class="note">Use %s as a placeholder for the query text.</p>
 </div>
 <div class="form-row">
 <label for="homepage">Homepage</label>
@@ -673,27 +781,9 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <input type="text" id="downloads_dir" name="downloads_dir" value="{downloads}">
 <p class="note">Leave blank to use the default Downloads folder.</p>
 </div>
-<div class="form-row">
-<label for="show_toolbar_hints">Show toolbar hints</label>
-<select id="show_toolbar_hints" name="show_toolbar_hints">
-{hints_opt}
-</select>
-<p class="note">Show a short description in the status bar when hovering toolbar buttons.</p>
-</div>
-<div class="form-row">
-<label for="show_bookmarks_bar">Show bookmarks bar</label>
-<select id="show_bookmarks_bar" name="show_bookmarks_bar">
-{bookmarks_bar_opt}
-</select>
-<p class="note">Display the bookmarks bar below the toolbar for quick access.</p>
-</div>
-<div class="form-row">
-<label for="show_status_bar">Show status bar</label>
-<select id="show_status_bar" name="show_status_bar">
-{status_bar_opt}
-</select>
-<p class="note">Display the status bar at the bottom of the window.</p>
-</div>
+{hints_checkbox}
+{bookmarks_bar_checkbox}
+{status_bar_checkbox}
 <div class="form-row">
 <label for="default_zoom">Default zoom</label>
 <select id="default_zoom" name="default_zoom">
@@ -785,6 +875,29 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
   }}
 }})();
 </script>
+<script>
+(function(){{
+  var preset = document.getElementById('search_engine_preset');
+  var urlInput = document.getElementById('search_engine_url');
+  if (!preset || !urlInput) return;
+  var templates = {{
+    duckduckgo: "https://duckduckgo.com/?q=%s",
+    google: "https://www.google.com/search?q=%s",
+    bing: "https://www.bing.com/search?q=%s"
+  }};
+  function update(){{
+    var val = preset.value;
+    if (val !== 'custom'){{
+      urlInput.value = templates[val];
+      urlInput.classList.add('search-url-hidden');
+    }} else {{
+      urlInput.classList.remove('search-url-hidden');
+    }}
+  }}
+  preset.addEventListener('change', update);
+  update();
+}})();
+</script>
 </body>
 </html>"#,
         theme_css = theme_css,
@@ -792,9 +905,9 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
         dark_opt = dark_opt,
         system_opt = system_opt,
         saved_banner = saved_banner,
-        hints_opt = hints_opt,
-        bookmarks_bar_opt = bookmarks_bar_opt,
-        status_bar_opt = status_bar_opt,
+        hints_checkbox = hints_checkbox,
+        bookmarks_bar_checkbox = bookmarks_bar_checkbox,
+        status_bar_checkbox = status_bar_checkbox,
         downloads = downloads,
         accent_color = accent_color_escaped,
         new_tab_opt = new_tab_opt,
@@ -816,8 +929,29 @@ pub fn build_bookmarks_page(
         .iter()
         .rev()
         .map(|b| {
-            let title = html_escape(&b.title);
             let url = html_escape(&b.url);
+            let title = html_escape(&b.title);
+            if is_bookmark_folder(&b.url) {
+                let name = bookmark_folder_name(&b.url).unwrap_or_default();
+                let escaped_name = html_escape(&name);
+                let delete_url = format!("about:bookmarks?delete={}", urlencoding::encode(&b.url));
+                let edit_url_param = format!("about:bookmarks?edit={}", urlencoding::encode(&b.url));
+                if edit_url_str == b.url {
+                    return format!(
+                        r#"<li class="bookmark editing folder-row">
+<form method="GET" action="about:bookmarks">
+<input type="hidden" name="save_folder" value="1" />
+<input type="hidden" name="old_folder" value="{escaped_name}" />
+<div class="form-row"><label for="edit-folder-title">Folder name</label><input type="text" id="edit-folder-title" name="new_folder_title" value="{escaped_name}" autofocus /></div>
+<div class="form-actions"><button type="submit" class="btn btn-primary">Save</button><a class="btn" href="about:bookmarks">Cancel</a></div>
+</form>
+</li>"#,
+                    );
+                }
+                return format!(
+                    r#"<li class="bookmark folder-row" data-folder="{escaped_name}"><span class="folder-icon">&#128193;</span> <span class="folder-title">{title}</span><span class="url">Folder — <a class="edit" href="{edit_url_param}">edit</a> · <a class="delete" href="{delete_url}" onclick="return confirm('Delete this folder? Bookmarks inside will become uncategorized.')">delete</a></span></li>"#,
+                );
+            }
             let folder = b.folder.as_deref().unwrap_or("").trim();
             let escaped_folder = html_escape(folder);
             let folder_label = if folder.is_empty() {
@@ -850,12 +984,19 @@ pub fn build_bookmarks_page(
         })
         .collect();
     let folder_datalist = {
-        let mut folders: Vec<&str> = Vec::new();
+        let mut folders: Vec<String> = Vec::new();
         for b in bookmarks.iter().rev() {
-            if let Some(ref f) = b.folder {
+            if is_bookmark_folder(&b.url) {
+                if let Some(name) = bookmark_folder_name(&b.url) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && !folders.iter().any(|f| f == trimmed) {
+                        folders.push(trimmed.to_string());
+                    }
+                }
+            } else if let Some(ref f) = b.folder {
                 let trimmed = f.trim();
-                if !trimmed.is_empty() && !folders.contains(&trimmed) {
-                    folders.push(trimmed);
+                if !trimmed.is_empty() && !folders.iter().any(|x| x == trimmed) {
+                    folders.push(trimmed.to_string());
                 }
             }
         }
@@ -870,12 +1011,19 @@ pub fn build_bookmarks_page(
         }
     };
     let folder_filter = {
-        let mut folders: Vec<&str> = Vec::new();
+        let mut folders: Vec<String> = Vec::new();
         for b in bookmarks.iter().rev() {
-            if let Some(ref f) = b.folder {
+            if is_bookmark_folder(&b.url) {
+                if let Some(name) = bookmark_folder_name(&b.url) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && !folders.iter().any(|f| f == trimmed) {
+                        folders.push(trimmed.to_string());
+                    }
+                }
+            } else if let Some(ref f) = b.folder {
                 let trimmed = f.trim();
-                if !trimmed.is_empty() && !folders.contains(&trimmed) {
-                    folders.push(trimmed);
+                if !trimmed.is_empty() && !folders.iter().any(|x| x == trimmed) {
+                    folders.push(trimmed.to_string());
                 }
             }
         }
@@ -885,7 +1033,7 @@ pub fn build_bookmarks_page(
             let options = folders
                 .iter()
                 .map(|f| {
-                    let selected = folder == Some(*f);
+                    let selected = folder == Some(f.as_str());
                     format!(
                         r#"<option value="{}"{}>{}</option>"#,
                         html_escape(f),
@@ -922,6 +1070,9 @@ h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 ul {{ list-style: none; padding: 0; }}
 li.bookmark {{ margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
 li.bookmark.editing {{ background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }}
+li.bookmark.folder-row {{ display: flex; align-items: center; flex-wrap: wrap; }}
+li.bookmark.folder-row .folder-icon {{ font-size: 18px; margin-right: 8px; }}
+li.bookmark.folder-row .folder-title {{ font-weight: 500; }}
 a {{ font-size: 16px; color: var(--link); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 a.history-link {{ display: block; }}
@@ -955,6 +1106,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 {saved_banner}
 <input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" />
 <div class="bookmark-actions-secondary">
+  <a class="btn" href="about:bookmarks?new_folder=1">New folder</a>
   <a class="btn" href="about:bookmarks?export=1">Export bookmarks</a>
   <button type="button" class="btn" id="bookmark-import-btn">Import bookmarks</button>
   <input type="file" id="bookmark-import-file" accept=".json" style="display:none" />
@@ -1012,7 +1164,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
         folder_filter = folder_filter,
         folder_datalist = folder_datalist,
         list = if rows.is_empty() {
-            r#"<p class="empty">No bookmarks yet. Open the menu and choose Add Bookmark.</p>"#
+            r#"<p class="empty">No bookmarks yet. Open the menu and choose Add Bookmark, or create a folder above.</p>"#
                 .to_string()
         } else {
             format!("<ul>{}</ul>", rows)
@@ -1237,6 +1389,7 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 </tbody>
 </table>
 </div>
+
 </body>
 </html>"#,
         theme_css = theme_css,
@@ -1283,6 +1436,7 @@ h1 {{ font-size: 48px; font-weight: 400; margin-bottom: 16px; color: var(--fg); 
 </div>
 <p class="reload-hint">Reload via browser chrome: menu <b>View &gt; Reload</b> or <b>Ctrl+R</b>.</p>
 </div>
+
 </body>
 </html>"#,
         theme_css = theme_css,
