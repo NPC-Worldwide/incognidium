@@ -50,8 +50,7 @@ const DEFAULT_HEIGHT: u32 = 900;
 const TOOLBAR_HEIGHT: u32 = 40;
 const MENU_BAR_HEIGHT: u32 = 32;
 const STATUS_BAR_HEIGHT: u32 = 22;
-const CHROME_HEIGHT: u32 = TOOLBAR_HEIGHT + MENU_BAR_HEIGHT + STATUS_BAR_HEIGHT;
-const ADDR_BAR_LEFT: f32 = 286.0;
+const ADDR_BAR_LEFT: f32 = 252.0;
 
 const ADDR_BAR_TOP: f32 = 6.0;
 const ADDR_BAR_HEIGHT: f32 = 28.0;
@@ -139,9 +138,10 @@ fn parse_settings_query(
     Option<bool>,
     Option<String>,
     Option<f32>,
+    Option<bool>,
 ) {
     let Some(qs) = url.splitn(2, '?').nth(1) else {
-        return (None, None, None, None, None, None, None, None, None);
+        return (None, None, None, None, None, None, None, None, None, None);
     };
     let mut search = None;
     let mut home = None;
@@ -149,6 +149,7 @@ fn parse_settings_query(
     let mut downloads_dir = None;
     let mut show_toolbar_hints = None;
     let mut show_bookmarks_bar = None;
+    let mut show_status_bar = None;
     let mut startup_behavior = None;
     let mut accent_color = None;
     let mut default_zoom = None;
@@ -182,6 +183,9 @@ fn parse_settings_query(
                 "show_bookmarks_bar" => {
                     show_bookmarks_bar = Some(decoded.as_ref() == "true");
                 }
+                "show_status_bar" => {
+                    show_status_bar = Some(decoded.as_ref() == "true");
+                }
                 "startup_behavior" => {
                     startup_behavior = match decoded.as_ref() {
                         "new-tab-page" => Some(StartupBehavior::NewTabPage),
@@ -212,6 +216,7 @@ fn parse_settings_query(
         show_bookmarks_bar,
         accent_color,
         default_zoom,
+        show_status_bar,
     )
 }
 
@@ -386,6 +391,19 @@ struct App {
     // Persistent browser history
     history_entries: Vec<HistoryEntry>,
 
+    // Cached recent-history items shown in the History menu dropdown
+    history_menu_items: Vec<MenuItem<'static>>,
+
+    // Cached recent-bookmark items shown in the Bookmarks menu dropdown
+    bookmark_menu_items: Vec<MenuItem<'static>>,
+
+    // Cached recent-download items shown in the Tools menu dropdown
+    download_menu_items: Vec<MenuItem<'static>>,
+
+    // Open submenu path within the active menu-bar dropdown, empty when only
+    // the top-level dropdown is open. Each usize is an item index at that level.
+    menu_open_path: Vec<usize>,
+
     // Recently closed page URLs for Reopen Closed Tab (max 10)
     closed_tabs: Vec<String>,
     // Set to true by callers that reuse navigate() for an in-place refresh.
@@ -435,16 +453,24 @@ struct App {
     // Bookmarks bar transient hit rectangles for click handling.
     bookmark_hit_rects: Vec<(String, f32, f32, f32, f32)>,
     bookmark_overflow_menu: Option<BookmarkOverflowMenu>,
+    bookmark_folder_menu: Option<BookmarkFolderMenu>,
 }
 
 /// A right-click context menu shown over the page or address bar.
+#[derive(Clone, Copy)]
+enum ContextMenuItem {
+    Item(&'static str),
+    Separator,
+}
+
 struct ContextMenu {
     x: f32,
     y: f32,
-    items: Vec<&'static str>,
+    items: Vec<ContextMenuItem>,
     hover: Option<usize>,
     link_href: Option<String>,
     link_node_id: Option<incognidium_dom::NodeId>,
+    link_text: Option<String>,
     image_src: Option<String>,
     /// True when this menu belongs to the address bar rather than the page.
     address_bar: bool,
@@ -454,6 +480,16 @@ struct ContextMenu {
 struct BookmarkOverflowMenu {
     items: Vec<(String, String)>, // (display title, url)
     hover: Option<usize>,
+}
+
+/// Dropdown menu shown when a folder pill on the bookmarks bar is clicked.
+struct BookmarkFolderMenu {
+    folder: String,
+    items: Vec<(String, String)>, // (display title, url)
+    hover: Option<usize>,
+    pill_x: f32,
+    pill_y: f32,
+    pill_w: f32,
 }
 
 struct CachedLayout {
@@ -468,6 +504,7 @@ impl App {
             settings: self.settings.clone(),
             bookmarks: self.bookmarks.clone(),
             history: self.history_entries.clone(),
+            closed_tabs: self.closed_tabs.clone(),
         }
     }
 
@@ -483,8 +520,16 @@ impl App {
         }
     }
 
+    fn status_bar_height(&self) -> u32 {
+        if self.settings.show_status_bar {
+            STATUS_BAR_HEIGHT
+        } else {
+            0
+        }
+    }
+
     fn chrome_height(&self) -> u32 {
-        MENU_BAR_HEIGHT + TOOLBAR_HEIGHT + self.bookmarks_bar_height() + STATUS_BAR_HEIGHT
+        MENU_BAR_HEIGHT + TOOLBAR_HEIGHT + self.bookmarks_bar_height() + self.status_bar_height()
     }
 
     fn content_top_height(&self) -> u32 {
@@ -500,7 +545,7 @@ impl App {
         let theme = Theme::from_name(settings.theme, true)
             .with_accent_color(settings.accent_color.as_deref());
         let default_zoom = settings.default_zoom;
-        App {
+        let mut app = App {
             html_content: initial_html,
             current_url: initial_url.clone(),
             history: vec![initial_url.clone()],
@@ -555,10 +600,14 @@ impl App {
             modifiers: ModifiersState::empty(),
             bookmarks: load_bookmarks(),
             history_entries: load_history(),
+            history_menu_items: Vec::new(),
+            bookmark_menu_items: Vec::new(),
+            download_menu_items: Vec::new(),
             closed_tabs: Vec::new(),
             skip_record_closed_tab: false,
             menu_active: None,
             menu_item_hover: None,
+            menu_open_path: Vec::new(),
             is_fullscreen: false,
             frame_count: 0,
             zoom_factor: default_zoom,
@@ -588,7 +637,12 @@ impl App {
             context_menu: None,
             bookmark_hit_rects: Vec::new(),
             bookmark_overflow_menu: None,
-        }
+            bookmark_folder_menu: None,
+        };
+        app.refresh_history_menu_items();
+        app.refresh_bookmark_menu_items();
+        app.refresh_download_menu_items();
+        app
     }
 
     fn console_metrics(&self) -> (f32, f32, usize, f32) {
@@ -607,7 +661,7 @@ impl App {
         let line_h = 18.0 * scale;
         let header_h = 28.0 * scale;
         let overlay_h = (240.0 * scale)
-            .min(size.height as f32 - CHROME_HEIGHT as f32 * scale - pad * 2.0)
+            .min(size.height as f32 - self.chrome_height() as f32 * scale - pad * 2.0)
             .max(80.0);
         let content_h = overlay_h - header_h;
         let visible_lines = (content_h / line_h).floor() as usize;
@@ -707,6 +761,7 @@ impl App {
                 new_show_bookmarks_bar,
                 new_accent_color,
                 new_default_zoom,
+                new_show_status_bar,
             ) = parse_settings_query(&url_str);
             let mut changed = false;
             if let Some(ref search) = new_search {
@@ -737,6 +792,10 @@ impl App {
                 self.settings.show_bookmarks_bar = v;
                 changed = true;
             }
+            if let Some(v) = new_show_status_bar {
+                self.settings.show_status_bar = v;
+                changed = true;
+            }
             if let Some(sb) = new_startup_behavior {
                 self.settings.startup_behavior = sb;
                 changed = true;
@@ -744,6 +803,10 @@ impl App {
             if let Some(z) = new_default_zoom {
                 self.settings.default_zoom = z;
                 changed = true;
+            }
+            if changed {
+                self.zoom_factor = self.settings.default_zoom;
+                self.zoom_flash = Some((self.zoom_factor, Instant::now()));
             }
             if let Some(ref accent) = new_accent_color {
                 let trimmed = accent.trim();
@@ -788,7 +851,9 @@ impl App {
             || url_str == "about:downloads"
             || url_str.starts_with("about:downloads?")
             || url_str == "about:shortcuts"
-            || url_str == "about:add-bookmark";
+            || url_str == "about:add-bookmark"
+            || url_str == "about:clear-data"
+            || url_str.starts_with("about:clear-data?");
         if is_local_page {
             if self.history_pos + 1 < self.history.len() {
                 self.history.truncate(self.history_pos + 1);
@@ -1290,6 +1355,19 @@ impl App {
         self.navigate(&url);
     }
 
+    fn hard_reload(&mut self) {
+        let url = self.current_url.clone();
+        if self.show_local_page(&url) {
+            return;
+        }
+        // Hard reload bypasses in-memory image and CSS caches before refetching.
+        self.image_cache.clear();
+        self.external_css.clear();
+        self.cached_layout = None;
+        self.skip_record_closed_tab = true;
+        self.navigate(&url);
+    }
+
     /// Show a built-in `about:` page without touching the network stack.
     /// Returns false when the URL is not a known local page.
     fn show_local_page_source(&mut self, html: &str) {
@@ -1335,6 +1413,7 @@ impl App {
                         if let Err(e) = save_bookmarks(&self.bookmarks) {
                             eprintln!("Failed to save bookmarks: {e}");
                         }
+                        self.refresh_bookmark_menu_items();
                         self.button_hint = Some("Bookmark removed".to_string());
                         self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                         render_url = "about:bookmarks".to_string();
@@ -1361,6 +1440,7 @@ impl App {
                                 if let Err(e) = save_bookmarks(&self.bookmarks) {
                                     eprintln!("Failed to save bookmarks: {e}");
                                 }
+                                self.refresh_bookmark_menu_items();
                                 self.button_hint = Some("Bookmark updated".to_string());
                                 render_url = "about:bookmarks?saved=1".to_string();
                             }
@@ -1372,6 +1452,7 @@ impl App {
                     if let Err(e) = save_bookmarks(&self.bookmarks) {
                         eprintln!("Failed to clear bookmarks: {e}");
                     }
+                    self.refresh_bookmark_menu_items();
                     self.button_hint = Some("Bookmarks cleared".to_string());
                     render_url = "about:bookmarks".to_string();
                 }
@@ -1416,6 +1497,7 @@ impl App {
                                 if let Err(e) = save_bookmarks(&self.bookmarks) {
                                     eprintln!("Failed to save imported bookmarks: {e}");
                                 }
+                                self.refresh_bookmark_menu_items();
                                 self.button_hint = Some(format!("Imported {} bookmarks", imported));
                             }
                         }
@@ -1447,6 +1529,7 @@ impl App {
                                     if let Err(e) = save_history(&self.history_entries) {
                                         eprintln!("Failed to save history: {e}");
                                     }
+                                    self.refresh_history_menu_items();
                                     self.button_hint = Some("History entry removed".to_string());
                                     history_action_url = Some("about:history".to_string());
                                 }
@@ -1465,10 +1548,12 @@ impl App {
             if let Some(qs) = url.splitn(2, '?').nth(1) {
                 if qs.split('&').any(|p| p == "clear=1" || p == "clear") {
                     self.downloads.clear_completed();
+                    self.refresh_download_menu_items();
                     self.button_hint = Some("Completed downloads cleared".to_string());
                 }
                 if qs.split('&').any(|p| p == "clear=all") {
                     self.downloads.clear_all();
+                    self.refresh_download_menu_items();
                     self.button_hint = Some("All downloads cleared".to_string());
                 }
                 if qs.split('&').any(|p| p == "open_dir=1" || p == "open_dir") {
@@ -1509,6 +1594,7 @@ impl App {
                             retried += 1;
                         }
                     }
+                    self.refresh_download_menu_items();
                     self.button_hint = Some(format!("Retrying {retried} failed downloads"));
                     self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                 }
@@ -1522,16 +1608,19 @@ impl App {
                             match key {
                                 "cancel" => {
                                     if self.downloads.cancel(id) {
+                                        self.refresh_download_menu_items();
                                         self.button_hint = Some("Download cancelled".to_string());
                                     }
                                 }
                                 "retry" => {
                                     if self.downloads.retry(id) {
+                                        self.refresh_download_menu_items();
                                         self.button_hint = Some("Retrying download...".to_string());
                                     }
                                 }
                                 "remove" => {
                                     if self.downloads.remove(id) {
+                                        self.refresh_download_menu_items();
                                         self.button_hint = Some("Download removed".to_string());
                                     }
                                 }
@@ -1592,18 +1681,153 @@ impl App {
             render_url = "about:downloads".to_string();
         }
 
-        if render_url.starts_with("about:settings?") {
+        // Handle clear-browsing-data actions before rendering the page.
+        if render_url.starts_with("about:clear-data?") {
             if let Some(qs) = render_url.splitn(2, '?').nth(1) {
-                if qs.split('&').any(|p| p == "reset=1") {
-                    self.button_hint = Some("Settings reset".to_string());
-                    render_url = "about:settings?saved=1&reset=1".to_string();
+                let mut go = false;
+                let mut clear_history = false;
+                let mut clear_downloads = false;
+                let mut clear_bookmarks = false;
+                let mut clear_closed = false;
+                let mut range_hours: u64 = u64::MAX;
+                for pair in qs.split('&') {
+                    let mut it = pair.splitn(2, '=');
+                    let key = it.next().unwrap_or("");
+                    let value = it.next().unwrap_or("");
+                    match key {
+                        "go" if value == "1" => go = true,
+                        "history" if value == "1" => clear_history = true,
+                        "downloads" if value == "1" => clear_downloads = true,
+                        "bookmarks" if value == "1" => clear_bookmarks = true,
+                        "closed" if value == "1" => clear_closed = true,
+                        "range" => {
+                            if let Ok(h) = value.parse::<u64>() {
+                                range_hours = h;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                if go {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut parts: Vec<&'static str> = Vec::new();
+                    if clear_history {
+                        if range_hours == u64::MAX {
+                            self.clear_history();
+                        } else {
+                            let cutoff = now.saturating_sub(range_hours * 3600);
+                            let before = self.history_entries.len();
+                            self.history_entries.retain(|e| e.visited_at < cutoff);
+                            if self.history_entries.len() != before {
+                                if let Err(e) = save_history(&self.history_entries) {
+                                    eprintln!("Failed to save history: {e}");
+                                }
+                                self.refresh_history_menu_items();
+                            }
+                        }
+                        parts.push("history");
+                    }
+                    if clear_downloads {
+                        self.downloads.clear_all();
+                        self.refresh_download_menu_items();
+                        parts.push("downloads");
+                    }
+                    if clear_bookmarks {
+                        self.clear_bookmarks();
+                        parts.push("bookmarks");
+                    }
+                    if clear_closed {
+                        self.closed_tabs.clear();
+                        parts.push("closed tabs");
+                    }
+                    let hint = if parts.is_empty() {
+                        "No data selected to clear".to_string()
+                    } else {
+                        format!("Cleared {}", parts.join(", "))
+                    };
+                    self.button_hint = Some(hint);
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                    render_url = "about:clear-data?done=1".to_string();
+                }
+            }
+        }
+
+        let mut clear_data_banner: Option<&str> = None;
+        if render_url.starts_with("about:clear-data?") {
+            if render_url
+                .splitn(2, '?')
+                .nth(1)
+                .map(|q| q.split('&').any(|p| p == "done=1"))
+                .unwrap_or(false)
+            {
+                clear_data_banner = Some("Browsing data cleared.");
+            }
+        }
+
+        if render_url.starts_with("about:settings?") {
+            let query = render_url.splitn(2, '?').nth(1).unwrap_or("").to_string();
+            if query.split('&').any(|p| p == "reset=1") {
+                self.button_hint = Some("Settings reset".to_string());
+                render_url = "about:settings?saved=1&reset=1".to_string();
+            }
+            if query.split('&').any(|p| p == "export=1") {
+                let hint = match serde_json::to_string_pretty(&self.settings) {
+                    Ok(json) => {
+                        if let Some(cb) = self.clipboard.as_mut() {
+                            if cb.set_text(json).is_ok() {
+                                "Settings exported to clipboard".to_string()
+                            } else {
+                                "Clipboard failed".to_string()
+                            }
+                        } else {
+                            "Clipboard unavailable".to_string()
+                        }
+                    }
+                    Err(e) => format!("Export failed: {e}"),
+                };
+                self.button_hint = Some(hint);
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                render_url = "about:settings?saved=1".to_string();
+                self.request_redraw();
+            }
+            if query.split('&').any(|p| p == "import=1") {
+                let hint = match self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    Some(text) => match serde_json::from_str::<Settings>(text.trim()) {
+                        Ok(imported) => {
+                            self.settings = imported;
+                            if let Err(e) = save_settings(&self.settings) {
+                                eprintln!("Failed to save imported settings: {e}");
+                            }
+                            self.apply_theme();
+                            self.layout_dirty = true;
+                            "Settings imported".to_string()
+                        }
+                        Err(e) => format!("Import failed: {e}"),
+                    },
+                    None => "Clipboard unavailable".to_string(),
+                };
+                self.button_hint = Some(hint);
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                render_url = "about:settings?saved=1".to_string();
+                self.request_redraw();
             }
         }
 
         let html = if render_url == "about:downloads" || render_url.starts_with("about:downloads?")
         {
             chrome_ui::build_downloads_page(self.downloads.items(), &self.theme)
+        } else if render_url == "about:clear-data" || render_url.starts_with("about:clear-data?") {
+            chrome_ui::build_clear_data_page(
+                &self.history_entries,
+                self.downloads.items(),
+                &self.bookmarks,
+                &self.closed_tabs,
+                &self.theme,
+                clear_data_banner,
+            )
         } else {
             match build_local_page(&render_url, &self.user_data(), Some(&self.html_content)) {
                 Some(h) => h,
@@ -1762,7 +1986,6 @@ impl App {
     }
 
     fn submit_form(&mut self, submission: &FormSubmission) {
-        eprintln!("[chrome] submit_form: {:?}", submission);
         let request = match incognidium_shell::form_submission_to_fetch_request(
             submission,
             &self.current_url,
@@ -1776,19 +1999,6 @@ impl App {
         let action_url = request.url.clone();
         match incognidium_net::fetch_with_options(request) {
             Ok(resp) => {
-                eprintln!(
-                    "[chrome] form submission response: status={} len={} url={}",
-                    resp.status,
-                    resp.body.len(),
-                    resp.url
-                );
-                if !resp.body.is_empty() {
-                    let preview = &resp.body[..resp.body.len().min(512)];
-                    eprintln!(
-                        "[chrome] form submission body preview: {}",
-                        preview.replace('\n', " ")
-                    );
-                }
                 // Optionally log the post-challenge response body for analysis.
                 if std::env::var_os("INCOGNIDIUM_DUMP_CHALLENGE_HTML").is_some() {
                     let _ = std::fs::write("/tmp/incognidium_after_challenge.html", &resp.body);
@@ -1881,6 +2091,14 @@ impl App {
         // self.draw_menu_dropdown does not conflict with &mut self.surface.
         if let Some(idx) = self.menu_active {
             let layout = Self::menu_bar_layout(scale);
+            // When a nested submenu is open, keyboard hover belongs to the deepest
+            // panel; the top-level dropdown should not accidentally highlight the
+            // same index in its own list.
+            let kb_hover = if self.menu_open_path.is_empty() {
+                self.menu_item_hover
+            } else {
+                None
+            };
             self.draw_menu_dropdown(
                 &mut full,
                 scale,
@@ -1888,7 +2106,8 @@ impl App {
                 &layout,
                 phys_cursor_x,
                 phys_cursor_y,
-                self.menu_item_hover,
+                kb_hover,
+                self.modifiers.alt_key(),
             );
         }
 
@@ -1901,7 +2120,6 @@ impl App {
         let chrome_h_px = self.chrome_height();
         let bookmarks_visible = self.bookmarks_bar_visible();
         let bbh_px = self.bookmarks_bar_height();
-        let frame_angle = (self.frame_count % 60) as f32 * 6.0;
         let can_back = self.history_pos > 0;
         let can_fwd = self.history_pos + 1 < self.history.len();
         let navigating = self.is_navigating();
@@ -1914,18 +2132,51 @@ impl App {
             None
         } else if self.button_hint_until.is_some() {
             self.button_hint.clone()
+        } else if navigating {
+            self.status_message.clone()
         } else {
-            let title = self.current_page_title();
-            let url = &self.current_url;
-            if !title.is_empty() && title != *url {
-                Some(format!("{} — {}", title, url))
-            } else if !url.is_empty() {
-                Some(url.clone())
+            let active_downloads: Vec<_> = self
+                .downloads
+                .items()
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        chrome_ui::DownloadStatus::Pending | chrome_ui::DownloadStatus::InProgress
+                    )
+                })
+                .collect();
+            if !active_downloads.is_empty() {
+                let d = active_downloads[0];
+                let name = if d.filename.len() > 40 {
+                    format!("{}…", &d.filename[..39])
+                } else {
+                    d.filename.clone()
+                };
+                let progress = d.total_bytes.map(|t| {
+                    if t == 0 {
+                        0
+                    } else {
+                        (d.bytes_received * 100) / t
+                    }
+                });
+                Some(match progress {
+                    Some(pct) => format!("Downloading {} — {}%", name, pct),
+                    None => format!("Downloading {}...", name),
+                })
             } else {
-                self.button_hint
-                    .as_deref()
-                    .or(self.status_message.as_deref())
-                    .map(|s| s.to_string())
+                let title = self.current_page_title();
+                let url = &self.current_url;
+                if !title.is_empty() && title != *url {
+                    Some(format!("{} — {}", title, url))
+                } else if !url.is_empty() {
+                    Some(url.clone())
+                } else {
+                    self.button_hint
+                        .as_deref()
+                        .or(self.status_message.as_deref())
+                        .map(|s| s.to_string())
+                }
             }
         };
         // No hamburger menu; menu bar handles all actions.
@@ -2102,6 +2353,7 @@ impl App {
             self.menu_active,
             phys_cursor_x,
             phys_cursor_y,
+            self.modifiers.alt_key(),
             &self.theme,
         );
 
@@ -2218,8 +2470,14 @@ impl App {
                 if display.len() < title.len() {
                     display.push('…');
                 }
+                let is_folder = group.folder.is_some();
+                let arrow_w = if is_folder {
+                    measure_toolbar_text("▼", text_scale * 0.7)
+                } else {
+                    0.0
+                };
                 let text_w = measure_toolbar_text(&display, text_scale);
-                let pill_w = (text_w + pad_x * 2.0).max(item_h);
+                let pill_w = (text_w + pad_x * 2.0 + arrow_w + 4.0 * scale).max(item_h);
 
                 // Reserve space for the overflow button whenever there are
                 // groups remaining after this one.
@@ -2273,6 +2531,19 @@ impl App {
                     fg.2,
                     text_scale,
                 );
+                if is_folder {
+                    let arrow_x = bx + pad_x + text_w + 4.0 * scale;
+                    draw_toolbar_text(
+                        &mut full,
+                        arrow_x,
+                        by + item_h * 0.68,
+                        "▼",
+                        fg.0,
+                        fg.1,
+                        fg.2,
+                        text_scale * 0.7,
+                    );
+                }
                 let url = if let Some(folder) = group.folder {
                     format!("about:bookmarks?folder={}", urlencoding::encode(folder))
                 } else {
@@ -2353,6 +2624,20 @@ impl App {
                 );
             }
 
+            // Draw an open folder dropdown from the bookmarks bar.
+            if let Some(ref menu) = self.bookmark_folder_menu {
+                Self::draw_bookmark_folder_dropdown(
+                    &mut full,
+                    scale,
+                    phys_width,
+                    phys_height,
+                    menu,
+                    phys_cursor_x,
+                    phys_cursor_y,
+                    &self.theme,
+                );
+            }
+
             self.bookmark_hit_rects = bookmark_hit_rects;
         }
         let press = self
@@ -2363,7 +2648,6 @@ impl App {
             let enabled = match *btn {
                 ToolbarButton::Back => can_back,
                 ToolbarButton::Forward => can_fwd,
-                ToolbarButton::Stop => reloading,
                 ToolbarButton::Reload => true,
                 _ => true,
             };
@@ -2385,7 +2669,6 @@ impl App {
                 elapsed,
                 scale,
                 is_loading,
-                frame_angle,
                 self.downloads.active_count(),
                 &self.theme,
             );
@@ -2502,9 +2785,9 @@ impl App {
 
         // Status-bar loading progress indicator: a small marquee bar and text
         // that appears over the status bar while a page or its resources load.
-        if reloading {
-            let status_bar_y = phys_height as f32 - (STATUS_BAR_HEIGHT as f32 * scale);
-            let status_h = STATUS_BAR_HEIGHT as f32 * scale;
+        if self.settings.show_status_bar && reloading {
+            let status_bar_y = phys_height as f32 - (self.status_bar_height() as f32 * scale);
+            let status_h = self.status_bar_height() as f32 * scale;
             let pad = 8.0 * scale;
             let progress_w = (120.0 * scale).min(phys_width as f32 * 0.25);
             let progress_h = status_h * 0.4;
@@ -2570,6 +2853,11 @@ impl App {
             );
         }
 
+        // Compute status-bar height once so both the find bar and status bar use
+        // the same value. When the status bar is hidden, the find bar sits at the
+        // bottom of the window and the page viewport extends to the window edge.
+        let status_bar_h = self.status_bar_height() as f32 * scale;
+
         // Draw find bar overlay at the bottom of the chrome
         if self.find_bar_visible {
             let show_cursor = self.find_cursor_blink_phase;
@@ -2577,6 +2865,7 @@ impl App {
                 &mut full,
                 scale,
                 phys_width,
+                status_bar_h,
                 &self.find_query,
                 self.find_matches.len(),
                 self.find_current,
@@ -2592,49 +2881,29 @@ impl App {
 
         // Draw the status bar at the bottom of the window, above the find bar.
         // It shows the hovered link URL (or download target) and is otherwise empty.
-        let status_bar_y = phys_height as f32 - (STATUS_BAR_HEIGHT as f32 * scale);
-        draw_toolbar_rect(
-            &mut full,
-            0.0,
-            status_bar_y,
-            phys_width as f32,
-            STATUS_BAR_HEIGHT as f32 * scale,
-            self.theme.status_bar_bg.0,
-            self.theme.status_bar_bg.1,
-            self.theme.status_bar_bg.2,
-        );
-        if let Some(ref url) = self.hover_url {
-            let pad = 8.0 * scale;
-            let label = if url.len() > 120 {
-                format!("{}…", &url[..119])
-            } else {
-                url.clone()
-            };
-            draw_toolbar_text(
+        if status_bar_h > 0.0 {
+            let status_bar_y = phys_height as f32 - status_bar_h;
+            draw_toolbar_rect(
                 &mut full,
-                pad,
-                status_bar_y + (STATUS_BAR_HEIGHT as f32 * scale) * 0.68,
-                &label,
-                self.theme.status_bar_fg.0,
-                self.theme.status_bar_fg.1,
-                self.theme.status_bar_fg.2,
-                scale,
+                0.0,
+                status_bar_y,
+                phys_width as f32,
+                status_bar_h,
+                self.theme.status_bar_bg.0,
+                self.theme.status_bar_bg.1,
+                self.theme.status_bar_bg.2,
             );
-        }
-
-        if self.hover_url.is_none() {
-            if let Some(text) = status_text.as_deref() {
-                let bar_h = STATUS_BAR_HEIGHT as f32 * scale;
+            if let Some(ref url) = self.hover_url {
                 let pad = 8.0 * scale;
-                let label = if text.len() > 120 {
-                    format!("{}…", &text[..119])
+                let label = if url.len() > 120 {
+                    format!("{}…", &url[..119])
                 } else {
-                    text.to_string()
+                    url.clone()
                 };
                 draw_toolbar_text(
                     &mut full,
                     pad,
-                    status_bar_y + bar_h * 0.68,
+                    status_bar_y + status_bar_h * 0.68,
                     &label,
                     self.theme.status_bar_fg.0,
                     self.theme.status_bar_fg.1,
@@ -2642,28 +2911,49 @@ impl App {
                     scale,
                 );
             }
-        }
-        // Show zoom percentage on the right when not at 100%.
-        if (self.zoom_factor - 1.0).abs() > 0.001 {
-            let pct = (self.zoom_factor * 100.0).round() as i32;
-            let zoom_label = format!("{}%", pct);
-            let zoom_w = measure_toolbar_text(&zoom_label, scale);
-            let pad = 8.0 * scale;
-            draw_toolbar_text(
-                &mut full,
-                phys_width as f32 - zoom_w - pad,
-                status_bar_y + (STATUS_BAR_HEIGHT as f32 * scale) * 0.68,
-                &zoom_label,
-                self.theme.status_bar_fg.0,
-                self.theme.status_bar_fg.1,
-                self.theme.status_bar_fg.2,
-                scale,
-            );
+
+            if self.hover_url.is_none() {
+                if let Some(text) = status_text.as_deref() {
+                    let pad = 8.0 * scale;
+                    let label = if text.len() > 120 {
+                        format!("{}…", &text[..119])
+                    } else {
+                        text.to_string()
+                    };
+                    draw_toolbar_text(
+                        &mut full,
+                        pad,
+                        status_bar_y + status_bar_h * 0.68,
+                        &label,
+                        self.theme.status_bar_fg.0,
+                        self.theme.status_bar_fg.1,
+                        self.theme.status_bar_fg.2,
+                        scale,
+                    );
+                }
+            }
+            // Show zoom percentage on the right when not at 100%.
+            if (self.zoom_factor - 1.0).abs() > 0.001 {
+                let pct = (self.zoom_factor * 100.0).round() as i32;
+                let zoom_label = format!("{}%", pct);
+                let zoom_w = measure_toolbar_text(&zoom_label, scale);
+                let pad = 8.0 * scale;
+                draw_toolbar_text(
+                    &mut full,
+                    phys_width as f32 - zoom_w - pad,
+                    status_bar_y + status_bar_h * 0.68,
+                    &zoom_label,
+                    self.theme.status_bar_fg.0,
+                    self.theme.status_bar_fg.1,
+                    self.theme.status_bar_fg.2,
+                    scale,
+                );
+            }
         }
 
         // Draw in-app console overlay at the bottom of the window when visible.
         if self.console_visible {
-            let (copy_rect, clear_rect) = Self::draw_console_overlay(
+            let (copy_rect, clear_rect) = self.draw_console_overlay(
                 &mut full,
                 scale,
                 phys_width,
@@ -2767,10 +3057,10 @@ impl App {
             .min(size.width as f32 - pad * 2.0)
             .max(120.0);
         let overlay_h = (240.0 * scale)
-            .min(size.height as f32 - CHROME_HEIGHT as f32 * scale - pad * 2.0)
+            .min(size.height as f32 - self.chrome_height() as f32 * scale - pad * 2.0)
             .max(80.0);
         let x = size.width as f32 - overlay_w - pad;
-        let y = size.height as f32 - STATUS_BAR_HEIGHT as f32 * scale - overlay_h - pad;
+        let y = size.height as f32 - self.status_bar_height() as f32 * scale - overlay_h - pad;
         Some((x, y, overlay_w, overlay_h))
     }
 
@@ -2793,9 +3083,31 @@ impl App {
         // release compares the same coordinate space as the selection.
         self.mouse_press_pos = (logical_x, logical_y - content_top as f32);
 
-        // Close an open menu when pressing anywhere; if the press is on a menu
-        // label or dropdown item it will be handled by the release path.
+        // Absorb presses inside an open menu or submenu so they activate on
+        // release instead of dismissing the menu.
+        let phys_width = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32)
+            .unwrap_or(1400.0);
+        let phys_height = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().height as f32)
+            .unwrap_or(900.0);
+        if let Some((top_idx, path, item_idx)) =
+            self.menu_item_hit_at(scale, phys_x, phys_y, phys_width, phys_height)
+        {
+            self.menu_active = Some(top_idx);
+            self.menu_open_path = path;
+            self.menu_item_hover = Some(item_idx);
+            self.request_redraw();
+            return;
+        }
+
+        // Close an open menu when pressing anywhere outside it.
         let had_menu = self.menu_active.take().is_some();
+        self.menu_open_path.clear();
         self.menu_item_hover = None;
 
         // Dismiss a context menu on left press without starting a selection.
@@ -2851,12 +3163,49 @@ impl App {
                 self.request_redraw();
                 return;
             }
+            // Find bar click: focus and place the text cursor.
+            if self.find_bar_visible {
+                let phys_width = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size().width)
+                    .unwrap_or(1400);
+                let phys_height = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size().height)
+                    .unwrap_or(900);
+                let (idx, in_text) = find_bar_cursor_index(
+                    &self.find_query,
+                    phys_x,
+                    phys_y,
+                    scale,
+                    self.status_bar_height(),
+                    phys_width,
+                    phys_height,
+                );
+                if in_text {
+                    self.find_select_start = idx;
+                    self.find_select_end = idx;
+                    self.find_all_selected = false;
+                    self.find_cursor_pos = idx;
+                    self.find_cursor_blink_start = Instant::now();
+                    self.find_cursor_blink_phase = true;
+                    self.request_redraw();
+                    return;
+                }
+            }
             // Bookmarks bar click: navigate if a bookmark pill was hit.
             if self.bookmarks_bar_visible() {
                 // If the overflow dropdown is open, absorb presses inside it so
                 // item selection is handled on release.
                 if self.bookmark_overflow_menu.is_some()
                     && self.bookmark_overflow_item_at(phys_x, phys_y).is_some()
+                {
+                    return;
+                }
+                if self.bookmark_folder_menu.is_some()
+                    && self.bookmark_folder_item_at(phys_x, phys_y).is_some()
                 {
                     return;
                 }
@@ -2926,6 +3275,7 @@ impl App {
                                 }
                                 bx += pill_w + gap;
                             }
+                            self.bookmark_folder_menu = None;
                             self.bookmark_overflow_menu = Some(BookmarkOverflowMenu {
                                 items: overflow_items,
                                 hover: None,
@@ -2933,11 +3283,62 @@ impl App {
                             self.request_redraw();
                             return;
                         }
+
+                        let is_folder_url = url.starts_with("about:bookmarks?folder=");
+                        if is_folder_url {
+                            if let Some(folder) = url.strip_prefix("about:bookmarks?folder=") {
+                                if let Ok(decoded) = urlencoding::decode(folder) {
+                                    if let Some(ref menu) = self.bookmark_folder_menu {
+                                        if menu.folder == decoded.as_ref() {
+                                            self.bookmark_folder_menu = None;
+                                            self.request_redraw();
+                                            return;
+                                        }
+                                    }
+                                    let items: Vec<(String, String)> = self
+                                        .bookmarks
+                                        .iter()
+                                        .filter(|b| b.folder.as_deref() == Some(decoded.as_ref()))
+                                        .map(|b| {
+                                            let title = if b.title.is_empty() {
+                                                b.url.clone()
+                                            } else {
+                                                b.title.clone()
+                                            };
+                                            (title, b.url.clone())
+                                        })
+                                        .collect();
+                                    self.bookmark_overflow_menu = None;
+                                    self.bookmark_folder_menu = Some(BookmarkFolderMenu {
+                                        folder: decoded.into_owned(),
+                                        items,
+                                        hover: None,
+                                        pill_x: *bx,
+                                        pill_y: *by,
+                                        pill_w: *bw,
+                                    });
+                                    self.request_redraw();
+                                    return;
+                                }
+                            }
+                        }
+
                         let url = url.clone();
                         self.bookmark_overflow_menu = None;
+                        self.bookmark_folder_menu = None;
                         self.navigate(&url);
                         return;
                     }
+                }
+                // Dismiss any open bookmark dropdowns when the press lands outside
+                // both the dropdowns and the bookmark pills.
+                if self.bookmark_overflow_menu.is_some() {
+                    self.bookmark_overflow_menu = None;
+                    self.request_redraw();
+                }
+                if self.bookmark_folder_menu.is_some() {
+                    self.bookmark_folder_menu = None;
+                    self.request_redraw();
                 }
             }
             let addr_y = MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP;
@@ -2997,6 +3398,16 @@ impl App {
                 self.request_redraw();
             }
         }
+        // Close an open bookmarks folder dropdown when right-clicking outside it.
+        if let Some((dx, dy, dw, dh)) = self.bookmark_folder_dropdown_rect() {
+            let px = phys_x;
+            let py = phys_y;
+            let inside = px >= dx && px <= dx + dw && py >= dy && py <= dy + dh;
+            if !inside {
+                self.bookmark_folder_menu = None;
+                self.request_redraw();
+            }
+        }
 
         // Address bar right-click shows a text-editing context menu.
         let addr_y = MENU_BAR_HEIGHT as f32 + ADDR_BAR_TOP;
@@ -3009,16 +3420,18 @@ impl App {
                 x: phys_x,
                 y: phys_y,
                 items: vec![
-                    "Cut",
-                    "Copy",
-                    "Paste",
-                    "Paste and Go",
-                    "Select All",
-                    "Copy Page Address",
+                    ContextMenuItem::Item("Cut"),
+                    ContextMenuItem::Item("Copy"),
+                    ContextMenuItem::Item("Paste"),
+                    ContextMenuItem::Item("Paste and Go"),
+                    ContextMenuItem::Separator,
+                    ContextMenuItem::Item("Select All"),
+                    ContextMenuItem::Item("Copy Page Address"),
                 ],
                 hover: None,
                 link_href: None,
                 link_node_id: None,
+                link_text: None,
                 image_src: None,
                 address_bar: true,
             });
@@ -3035,30 +3448,60 @@ impl App {
         let link_fbox = self.flat_box_at(logical_x, page_y);
         let link_href = link_fbox.and_then(|fb| fb.link_href.clone());
         let link_node_id = link_fbox.map(|fb| fb.node_id);
+        let link_text = link_href.as_ref().map(|href| {
+            self.flat_boxes
+                .iter()
+                .filter(|fb| fb.link_href.as_ref() == Some(href))
+                .filter_map(|fb| fb.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("")
+                .trim()
+                .to_string()
+        });
         let image_fbox = self.image_at(logical_x, page_y);
         let image_src = image_fbox.and_then(|fb| fb.image_src.clone());
         let reloading = self.is_navigating() || self.images_loading.load(Ordering::SeqCst);
-        let items = if link_href.is_some() {
-            vec![
-                "Open Link",
-                "Save Link As...",
-                "Copy Link Address",
-                "Bookmark This Link",
-            ]
+        let items: Vec<ContextMenuItem> = if link_href.is_some() {
+            let mut link_items = vec![
+                ContextMenuItem::Item("Open Link"),
+                ContextMenuItem::Item("Save Link As..."),
+                ContextMenuItem::Item("Copy Link Address"),
+            ];
+            if link_text.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+                link_items.push(ContextMenuItem::Item("Copy Link Text"));
+            }
+            link_items.push(ContextMenuItem::Separator);
+            link_items.push(ContextMenuItem::Item("Bookmark This Link"));
+            link_items
         } else if image_src.is_some() {
-            vec!["Open Image", "Save Image As...", "Copy Image Address"]
+            vec![
+                ContextMenuItem::Item("Open Image"),
+                ContextMenuItem::Item("Save Image As..."),
+                ContextMenuItem::Item("Copy Image"),
+                ContextMenuItem::Item("Copy Image Address"),
+            ]
         } else {
-            let mut page_items = vec!["Back", "Forward"];
+            let mut page_items = vec![
+                ContextMenuItem::Item("Back"),
+                ContextMenuItem::Item("Forward"),
+                ContextMenuItem::Item("Reopen Closed Tab"),
+            ];
             if reloading {
-                page_items.push("Stop");
+                page_items.push(ContextMenuItem::Item("Stop"));
             } else {
-                page_items.push("Reload");
+                page_items.push(ContextMenuItem::Item("Reload"));
             }
+            page_items.push(ContextMenuItem::Separator);
             if !self.selection.text.is_empty() {
-                page_items.push("Copy");
+                page_items.push(ContextMenuItem::Item("Copy"));
+                page_items.push(ContextMenuItem::Item("Search for Selection"));
             }
-            page_items.push("Save Page As...");
-            page_items.push("Bookmark This Page");
+            page_items.push(ContextMenuItem::Item("Select All"));
+            page_items.push(ContextMenuItem::Item("Copy Page Address"));
+            page_items.push(ContextMenuItem::Item("Save Page As..."));
+            page_items.push(ContextMenuItem::Item("View Page Source"));
+            page_items.push(ContextMenuItem::Separator);
+            page_items.push(ContextMenuItem::Item("Bookmark This Page"));
             page_items
         };
         self.context_menu = Some(ContextMenu {
@@ -3068,6 +3511,7 @@ impl App {
             hover: None,
             link_href,
             link_node_id,
+            link_text,
             image_src,
             address_bar: false,
         });
@@ -3096,7 +3540,7 @@ impl App {
                 .context_menu
                 .as_ref()
                 .and_then(|m| m.items.get(idx))
-                .copied();
+                .map(|item| *item);
             self.context_menu = None;
             // Close an open bookmarks overflow dropdown when clicking outside it.
             if let Some((dx, dy, dw, dh)) = self.bookmark_overflow_dropdown_rect() {
@@ -3139,6 +3583,20 @@ impl App {
             if let Some(ref menu) = self.bookmark_overflow_menu {
                 if let Some((_, url)) = menu.items.get(idx) {
                     let url = url.clone();
+                    self.bookmark_overflow_menu = None;
+                    self.bookmark_folder_menu = None;
+                    self.navigate(&url);
+                    return;
+                }
+            }
+        }
+
+        // Bookmarks bar folder dropdown item click.
+        if let Some(idx) = self.bookmark_folder_item_at(phys_x, phys_y) {
+            if let Some(ref menu) = self.bookmark_folder_menu {
+                if let Some((_, url)) = menu.items.get(idx) {
+                    let url = url.clone();
+                    self.bookmark_folder_menu = None;
                     self.bookmark_overflow_menu = None;
                     self.navigate(&url);
                     return;
@@ -3218,7 +3676,7 @@ impl App {
             let pad = 8.0 * scale;
             let bar_w = (360.0 * scale).min(phys_width);
             let x = phys_width - bar_w - pad;
-            let y = phys_height - STATUS_BAR_HEIGHT as f32 * scale - h;
+            let y = phys_height - self.status_bar_height() as f32 * scale - h;
             let btn_size = h * 0.55;
             let btn_y = y + (h - btn_size) * 0.5;
             let gap = 4.0 * scale;
@@ -3256,6 +3714,11 @@ impl App {
                     return;
                 }
             }
+            // Absorb any other click inside the find bar so it doesn't pass through
+            // to the page content behind it.
+            if phys_y >= y && phys_y <= y + h {
+                return;
+            }
         }
 
         if was_dragging && drag_dist > 5.0 {
@@ -3276,29 +3739,56 @@ impl App {
 
         // If a menu dropdown is open, handle (or close) it first so clicks don't
         // pass through to the address bar or page content behind the menu.
-        if let Some(idx) = self.menu_active {
-            let layout = Self::menu_bar_layout(scale);
-            let (dx, dy, dw, dh) = Self::menu_dropdown_rect(scale, idx, &layout);
-            let line_h = 24.0 * scale;
-            let inside_dropdown =
-                phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh;
-            if inside_dropdown {
-                let rel_y = phys_y - dy - 6.0 * scale;
-                let item_idx = (rel_y / line_h).floor() as usize;
-                let (_, _, _, items) = layout[idx];
-                if item_idx < items.len() {
-                    if let MenuItem::Item(label, _, _, _) = items[item_idx] {
-                        self.execute_menu_item(label);
+        if self.menu_active.is_some() {
+            let phys_width = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().width as f32)
+                .unwrap_or(1400.0);
+            let phys_height = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().height as f32)
+                .unwrap_or(900.0);
+            if let Some((top_idx, mut path, item_idx)) =
+                self.menu_item_hit_at(scale, phys_x, phys_y, phys_width, phys_height)
+            {
+                let mut current_items = self.dropdown_items(top_idx);
+                for &p in &path {
+                    if let MenuItem::Submenu(_, children) = &current_items[p] {
+                        current_items = children.to_vec();
+                    } else {
+                        break;
                     }
                 }
-                self.menu_active = None;
-                self.menu_item_hover = None;
+                if item_idx < current_items.len() {
+                    match &current_items[item_idx] {
+                        MenuItem::Item(label, _, _, _, display_override) => {
+                            let label = *label;
+                            if display_override.is_some() {
+                                self.navigate(label);
+                            } else {
+                                self.execute_menu_item(label);
+                            }
+                            self.menu_active = None;
+                            self.menu_open_path.clear();
+                            self.menu_item_hover = None;
+                        }
+                        MenuItem::Submenu(_, children) => {
+                            path.push(item_idx);
+                            self.menu_open_path = path;
+                            self.menu_item_hover =
+                                Self::next_selectable_menu_item(children, None, 1);
+                        }
+                    }
+                }
                 self.request_redraw();
                 return;
             }
             // Click outside dropdown closes it; let the rest of release handle
             // toolbar/address bar/page clicks so buttons work while a menu was open.
             self.menu_active = None;
+            self.menu_open_path.clear();
             self.menu_item_hover = None;
             self.request_redraw();
             // If the click landed on a menu-bar label, open that menu instead.
@@ -3344,15 +3834,7 @@ impl App {
         // Check for link and form-control clicks (logical coordinates are
         // relative to the window; flat_boxes are relative to the page).
         let page_y = logical_y - content_top as f32;
-        eprintln!(
-            "[page-click] logical_x={logical_x} page_y={page_y} flat_boxes={}",
-            self.flat_boxes.len()
-        );
         if let Some(fbox) = self.flat_box_at(logical_x, page_y) {
-            eprintln!(
-                "[page-click] hit fbox node_id={:?} x={} y={} w={} h={} href={:?}",
-                fbox.node_id, fbox.x, fbox.y, fbox.width, fbox.height, fbox.link_href
-            );
             // Direct hit on a flat box that already carries a propagated href.
             if let Some(ref href) = fbox.link_href {
                 if !href.is_empty() {
@@ -3472,9 +3954,13 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        // Escape closes an open bookmarks overflow dropdown before other handling.
+        // Escape closes an open bookmarks dropdown before other handling.
         if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
             if self.bookmark_overflow_menu.take().is_some() {
+                self.request_redraw();
+                return;
+            }
+            if self.bookmark_folder_menu.take().is_some() {
                 self.request_redraw();
                 return;
             }
@@ -3615,6 +4101,21 @@ impl App {
                     }
                     return;
                 }
+                Key::Named(NamedKey::F3) => {
+                    if !self.find_matches.is_empty() {
+                        if self.modifiers.shift_key() {
+                            self.find_current = if self.find_current == 0 {
+                                self.find_matches.len() - 1
+                            } else {
+                                self.find_current - 1
+                            };
+                        } else {
+                            self.find_current = (self.find_current + 1) % self.find_matches.len();
+                        }
+                        self.scroll_to_find_match();
+                    }
+                    return;
+                }
                 Key::Named(NamedKey::ArrowDown) => {
                     if !self.find_matches.is_empty() {
                         self.find_current = (self.find_current + 1) % self.find_matches.len();
@@ -3653,6 +4154,21 @@ impl App {
                         self.find_cursor_pos = start.min(self.find_query.chars().count());
                         self.find_select_start = self.find_cursor_pos;
                         self.find_select_end = self.find_cursor_pos;
+                        self.update_find_matches();
+                        self.request_redraw();
+                    } else if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && self.find_cursor_pos > 0
+                    {
+                        let new_pos = Self::prev_word_boundary(&chars, self.find_cursor_pos);
+                        if new_pos < self.find_cursor_pos {
+                            let mut chars = chars;
+                            chars.drain(new_pos..self.find_cursor_pos);
+                            self.find_query = chars.into_iter().collect();
+                        }
+                        self.find_cursor_pos = new_pos;
+                        self.find_all_selected = false;
+                        self.find_select_start = new_pos;
+                        self.find_select_end = new_pos;
                         self.update_find_matches();
                         self.request_redraw();
                     } else if self.find_cursor_pos > 0 {
@@ -3745,45 +4261,116 @@ impl App {
                     return;
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
-                    self.find_all_selected = false;
-                    self.find_select_start = 0;
-                    self.find_select_end = 0;
-                    if self.find_cursor_pos > 0 {
-                        self.find_cursor_pos -= 1;
-                        self.find_cursor_blink_start = Instant::now();
-                        self.find_cursor_blink_phase = true;
-                        self.request_redraw();
+                    let len = self.find_query.chars().count();
+                    let shift = self.modifiers.shift_key();
+                    if self.find_all_selected {
+                        self.find_all_selected = false;
+                        self.find_cursor_pos = len;
+                        self.find_select_start = len;
+                        self.find_select_end = len;
+                    }
+                    if shift {
+                        if self.find_select_start == self.find_select_end {
+                            self.find_select_start = self.find_cursor_pos;
+                            self.find_select_end = self.find_cursor_pos;
+                        }
+                        if self.find_cursor_pos > 0 {
+                            self.find_cursor_pos -= 1;
+                            self.find_select_end = self.find_cursor_pos;
+                            self.find_cursor_blink_start = Instant::now();
+                            self.find_cursor_blink_phase = true;
+                            self.request_redraw();
+                        }
+                    } else {
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                        if self.find_cursor_pos > 0 {
+                            self.find_cursor_pos -= 1;
+                            self.find_cursor_blink_start = Instant::now();
+                            self.find_cursor_blink_phase = true;
+                            self.request_redraw();
+                        }
                     }
                     return;
                 }
                 Key::Named(NamedKey::ArrowRight) => {
                     let len = self.find_query.chars().count();
-                    self.find_all_selected = false;
-                    self.find_select_start = 0;
-                    self.find_select_end = 0;
-                    if self.find_cursor_pos < len {
-                        self.find_cursor_pos += 1;
-                        self.find_cursor_blink_start = Instant::now();
-                        self.find_cursor_blink_phase = true;
-                        self.request_redraw();
+                    let shift = self.modifiers.shift_key();
+                    if self.find_all_selected {
+                        self.find_all_selected = false;
+                        self.find_cursor_pos = 0;
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                    }
+                    if shift {
+                        if self.find_select_start == self.find_select_end {
+                            self.find_select_start = self.find_cursor_pos;
+                            self.find_select_end = self.find_cursor_pos;
+                        }
+                        if self.find_cursor_pos < len {
+                            self.find_cursor_pos += 1;
+                            self.find_select_end = self.find_cursor_pos;
+                            self.find_cursor_blink_start = Instant::now();
+                            self.find_cursor_blink_phase = true;
+                            self.request_redraw();
+                        }
+                    } else {
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                        if self.find_cursor_pos < len {
+                            self.find_cursor_pos += 1;
+                            self.find_cursor_blink_start = Instant::now();
+                            self.find_cursor_blink_phase = true;
+                            self.request_redraw();
+                        }
                     }
                     return;
                 }
                 Key::Named(NamedKey::Home) => {
-                    self.find_all_selected = false;
-                    self.find_select_start = 0;
-                    self.find_select_end = 0;
-                    self.find_cursor_pos = 0;
+                    let len = self.find_query.chars().count();
+                    let shift = self.modifiers.shift_key();
+                    if self.find_all_selected {
+                        self.find_all_selected = false;
+                        self.find_select_start = len;
+                        self.find_select_end = len;
+                    }
+                    if shift {
+                        if self.find_select_start == self.find_select_end {
+                            self.find_select_start = self.find_cursor_pos;
+                            self.find_select_end = self.find_cursor_pos;
+                        }
+                        self.find_select_end = 0;
+                        self.find_cursor_pos = 0;
+                    } else {
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                        self.find_cursor_pos = 0;
+                    }
                     self.find_cursor_blink_start = Instant::now();
                     self.find_cursor_blink_phase = true;
                     self.request_redraw();
                     return;
                 }
                 Key::Named(NamedKey::End) => {
-                    self.find_all_selected = false;
-                    self.find_select_start = 0;
-                    self.find_select_end = 0;
-                    self.find_cursor_pos = self.find_query.chars().count();
+                    let len = self.find_query.chars().count();
+                    let shift = self.modifiers.shift_key();
+                    if self.find_all_selected {
+                        self.find_all_selected = false;
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                    }
+                    if shift {
+                        if self.find_select_start == self.find_select_end {
+                            self.find_select_start = self.find_cursor_pos;
+                            self.find_select_end = self.find_cursor_pos;
+                        }
+                        self.find_select_end = len;
+                        self.find_cursor_pos = len;
+                    } else {
+                        self.find_select_start = 0;
+                        self.find_select_end = 0;
+                        self.find_cursor_pos = len;
+                    }
                     self.find_cursor_blink_start = Instant::now();
                     self.find_cursor_blink_phase = true;
                     self.request_redraw();
@@ -3799,6 +4386,88 @@ impl App {
                     self.find_select_end = self.find_cursor_pos;
                     self.find_cursor_blink_start = Instant::now();
                     self.find_cursor_blink_phase = true;
+                    self.request_redraw();
+                    return;
+                }
+                Key::Character(ch)
+                    if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && ch.eq_ignore_ascii_case("c") =>
+                {
+                    let selected = if self.find_all_selected {
+                        self.find_query.clone()
+                    } else {
+                        let chars: Vec<char> = self.find_query.chars().collect();
+                        let start = self.find_select_start.min(self.find_select_end);
+                        let end = self
+                            .find_select_start
+                            .max(self.find_select_end)
+                            .min(chars.len());
+                        chars[start..end].iter().collect()
+                    };
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(selected);
+                    }
+                    return;
+                }
+                Key::Character(ch)
+                    if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && ch.eq_ignore_ascii_case("v") =>
+                {
+                    if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                        let chars: Vec<char> = self.find_query.chars().collect();
+                        let len = chars.len();
+                        let start = if self.find_all_selected {
+                            0
+                        } else {
+                            self.find_select_start.min(self.find_select_end)
+                        };
+                        let end = if self.find_all_selected {
+                            len
+                        } else {
+                            self.find_select_start.max(self.find_select_end).min(len)
+                        };
+                        let mut new_chars = chars[..start].to_vec();
+                        new_chars.extend(text.chars().filter(|c| *c >= ' ' && *c != '\x7f'));
+                        new_chars.extend(&chars[end..]);
+                        self.find_query = new_chars.into_iter().collect();
+                        self.find_cursor_pos =
+                            start + text.chars().filter(|c| *c >= ' ' && *c != '\x7f').count();
+                        self.find_all_selected = false;
+                        self.find_select_start = self.find_cursor_pos;
+                        self.find_select_end = self.find_cursor_pos;
+                        self.update_find_matches();
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                Key::Character(ch)
+                    if (self.modifiers.control_key() || self.modifiers.super_key())
+                        && ch.eq_ignore_ascii_case("x") =>
+                {
+                    let chars: Vec<char> = self.find_query.chars().collect();
+                    let len = chars.len();
+                    let start = if self.find_all_selected {
+                        0
+                    } else {
+                        self.find_select_start.min(self.find_select_end)
+                    };
+                    let end = if self.find_all_selected {
+                        len
+                    } else {
+                        self.find_select_start.max(self.find_select_end).min(len)
+                    };
+                    let selected: String = chars[start..end].iter().collect();
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(selected);
+                    }
+                    let mut new_chars = chars[..start].to_vec();
+                    new_chars.extend(&chars[end..]);
+                    self.find_query = new_chars.into_iter().collect();
+                    self.find_cursor_pos = start;
+                    self.find_all_selected = false;
+                    self.find_select_start = self.find_cursor_pos;
+                    self.find_select_end = self.find_cursor_pos;
+                    self.update_find_matches();
                     self.request_redraw();
                     return;
                 }
@@ -3890,6 +4559,16 @@ impl App {
                     self.address_select_start = start;
                     self.address_select_end = start;
                     self.request_redraw();
+                } else if self.modifiers.control_key() || self.modifiers.super_key() {
+                    let chars: Vec<char> = self.address_text.chars().collect();
+                    let new_pos = Self::prev_word_boundary(&chars, self.cursor_pos);
+                    if new_pos < self.cursor_pos {
+                        let mut chars = chars;
+                        chars.drain(new_pos..self.cursor_pos);
+                        self.address_text = chars.into_iter().collect();
+                        self.cursor_pos = new_pos;
+                    }
+                    self.request_redraw();
                 } else if self.cursor_pos > 0 {
                     let mut chars: Vec<char> = self.address_text.chars().collect();
                     chars.remove(self.cursor_pos - 1);
@@ -3915,6 +4594,15 @@ impl App {
                     self.cursor_pos = start;
                     self.address_select_start = start;
                     self.address_select_end = start;
+                    self.request_redraw();
+                } else if self.modifiers.control_key() || self.modifiers.super_key() {
+                    let chars: Vec<char> = self.address_text.chars().collect();
+                    let end = Self::next_word_boundary(&chars, self.cursor_pos);
+                    if end > self.cursor_pos {
+                        let mut chars = chars;
+                        chars.drain(self.cursor_pos..end);
+                        self.address_text = chars.into_iter().collect();
+                    }
                     self.request_redraw();
                 } else if self.cursor_pos < self.address_text.len() {
                     let mut chars: Vec<char> = self.address_text.chars().collect();
@@ -4241,12 +4929,13 @@ impl App {
             .as_ref()
             .map(|w| w.inner_size().height as f32 / scale)
             .unwrap_or(600.0)
-            - CONTENT_TOP_HEIGHT as f32
-            - STATUS_BAR_HEIGHT as f32;
-        if y < CONTENT_TOP_HEIGHT as f32 || y > CONTENT_TOP_HEIGHT as f32 + viewport_h {
+            - self.content_top_height() as f32
+            - self.status_bar_height() as f32;
+        let content_top = self.content_top_height() as f32;
+        if y < content_top || y > content_top + viewport_h {
             return None;
         }
-        let page_y = y - CONTENT_TOP_HEIGHT as f32;
+        let page_y = y - content_top;
         self.hover_status_text(x, page_y)
     }
 
@@ -4261,7 +4950,7 @@ impl App {
                 let pad = 8.0 * scale;
                 let bar_w = (320.0 * scale).min(phys_width);
                 let x = phys_width - bar_w - pad;
-                let y = phys_height - STATUS_BAR_HEIGHT as f32 * scale - h;
+                let y = phys_height - self.status_bar_height() as f32 * scale - h;
                 let btn_size = h * 0.55;
                 let btn_x = x + bar_w - pad - btn_size;
                 let btn_y = y + (h - btn_size) * 0.5;
@@ -4472,12 +5161,32 @@ impl App {
             self.address_suggestion_index = None;
             return;
         }
-        let query = self.address_text.to_lowercase();
+        let query_lower = self.address_text.to_lowercase();
+        let trimmed = self.address_text.trim();
+        let looks_like_url = trimmed.starts_with("about:")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("file://")
+            || (!trimmed.contains(' ')
+                && (trimmed.contains('.') || trimmed.eq_ignore_ascii_case("localhost")));
         let mut seen = std::collections::HashSet::new();
         let mut results = Vec::new();
+        if !looks_like_url {
+            let search_url = resolve_search_or_url(&self.settings, &self.address_text);
+            let display_query = if trimmed.len() > 40 {
+                format!("{}…", &trimmed[..39])
+            } else {
+                trimmed.to_string()
+            };
+            results.push(AddressSuggestion {
+                title: format!("Search for {}", display_query),
+                url: search_url.clone(),
+            });
+            seen.insert(search_url);
+        }
         for b in &self.bookmarks {
-            let matches =
-                b.url.to_lowercase().contains(&query) || b.title.to_lowercase().contains(&query);
+            let matches = b.url.to_lowercase().contains(&query_lower)
+                || b.title.to_lowercase().contains(&query_lower);
             if matches && seen.insert(b.url.clone()) {
                 results.push(AddressSuggestion {
                     title: b.title.clone(),
@@ -4486,8 +5195,8 @@ impl App {
             }
         }
         for h in &self.history_entries {
-            let matches =
-                h.url.to_lowercase().contains(&query) || h.title.to_lowercase().contains(&query);
+            let matches = h.url.to_lowercase().contains(&query_lower)
+                || h.title.to_lowercase().contains(&query_lower);
             if matches && seen.insert(h.url.clone()) {
                 results.push(AddressSuggestion {
                     title: h.title.clone(),
@@ -4835,7 +5544,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| match item {
-                MenuItem::Item(_, _, _, disabled) => !disabled,
+                MenuItem::Item(_, _, _, disabled, _) => !disabled,
                 MenuItem::Submenu(_, _) => false,
             })
             .map(|(i, _)| i)
@@ -4882,8 +5591,9 @@ impl App {
         for offset in 1..=selectable.len() {
             let pos = (start + offset) % selectable.len();
             let idx = selectable[pos];
-            if let MenuItem::Item(label, _, _, _) = &items[idx] {
-                let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
+            if let MenuItem::Item(label, _, _, _, display_override) = &items[idx] {
+                let text = display_override.unwrap_or(label);
+                let first_lower = text.chars().next().and_then(|c| c.to_lowercase().next());
                 if first_lower == Some(needle) {
                     return Some(idx);
                 }
@@ -4896,7 +5606,7 @@ impl App {
         let needle = letter.to_lowercase().next().unwrap_or(letter);
         MENU_BAR.iter().position(|item| {
             let label = match item {
-                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _) => label,
+                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _, _) => label,
             };
             let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
             first_lower == Some(needle)
@@ -4909,7 +5619,19 @@ impl App {
             None => return false,
         };
         let count = MENU_BAR.len();
-        let items = Self::item_children(&MENU_BAR[idx]);
+        let items: Vec<MenuItem<'static>> = match &MENU_BAR[idx] {
+            MenuItem::Submenu("History", _) => self.history_dropdown_items(),
+            MenuItem::Submenu("Bookmarks", _) => self.bookmark_dropdown_items(),
+            MenuItem::Submenu("Tools", _) => self.tools_dropdown_items(),
+            MenuItem::Submenu(_, children) => children.to_vec(),
+            _ => Vec::new(),
+        };
+
+        // When a submenu is open, navigation operates on the deepest open level.
+        if !self.menu_open_path.is_empty() {
+            return self.handle_submenu_keys(event, &items);
+        }
+
         match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft) => {
                 self.menu_active = Some(if idx == 0 { count - 1 } else { idx - 1 });
@@ -4918,9 +5640,112 @@ impl App {
                 true
             }
             Key::Named(NamedKey::ArrowRight) => {
+                if let Some(hover) = self.menu_item_hover {
+                    if let MenuItem::Submenu(_, children) = &items[hover] {
+                        if !children.is_empty() {
+                            self.menu_open_path.push(hover);
+                            self.menu_item_hover =
+                                Self::next_selectable_menu_item(children, None, 1);
+                            self.request_redraw();
+                            return true;
+                        }
+                    }
+                }
                 self.menu_active = Some((idx + 1) % count);
                 self.menu_item_hover = None;
                 self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.menu_item_hover =
+                    Self::next_selectable_menu_item(&items, self.menu_item_hover, 1);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.menu_item_hover =
+                    Self::next_selectable_menu_item(&items, self.menu_item_hover, -1);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                if let Some(item_idx) = self.menu_item_hover {
+                    if let MenuItem::Item(label, _, _, _, display_override) = &items[item_idx] {
+                        if display_override.is_some() {
+                            self.navigate(label);
+                        } else {
+                            self.execute_menu_item(label);
+                        }
+                        self.menu_active = None;
+                        self.menu_item_hover = None;
+                    } else if let MenuItem::Submenu(_, children) = &items[item_idx] {
+                        if !children.is_empty() {
+                            self.menu_open_path.push(item_idx);
+                            self.menu_item_hover =
+                                Self::next_selectable_menu_item(children, None, 1);
+                        }
+                    }
+                    self.request_redraw();
+                }
+                true
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.menu_active = None;
+                self.menu_item_hover = None;
+                self.request_redraw();
+                true
+            }
+            Key::Character(ch)
+                if ch.chars().count() == 1
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key() =>
+            {
+                if let Some(c) = ch.chars().next() {
+                    self.menu_item_hover =
+                        Self::find_menu_item_by_letter(&items, c, self.menu_item_hover);
+                    self.request_redraw();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_submenu_keys(&mut self, event: &KeyEvent, root_items: &[MenuItem<'static>]) -> bool {
+        let mut items = root_items;
+        let mut parent_items: Option<&[MenuItem<'static>]> = None;
+        for (depth, &idx) in self.menu_open_path.iter().enumerate() {
+            parent_items = Some(items);
+            if let MenuItem::Submenu(_, children) = &items[idx] {
+                items = children;
+            } else {
+                // Path points to a leaf; close invalid submenu state.
+                self.menu_open_path.truncate(depth);
+                self.menu_item_hover = None;
+                self.request_redraw();
+                return true;
+            }
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowLeft) => {
+                self.menu_open_path.pop();
+                self.menu_item_hover = self.menu_open_path.last().copied();
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(hover) = self.menu_item_hover {
+                    if let MenuItem::Submenu(_, children) = &items[hover] {
+                        if !children.is_empty() {
+                            self.menu_open_path.push(hover);
+                            self.menu_item_hover =
+                                Self::next_selectable_menu_item(children, None, 1);
+                            self.request_redraw();
+                            return true;
+                        }
+                    }
+                }
                 true
             }
             Key::Named(NamedKey::ArrowDown) => {
@@ -4937,11 +5762,22 @@ impl App {
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 if let Some(item_idx) = self.menu_item_hover {
-                    if let MenuItem::Item(label, _, _, _) = &items[item_idx] {
-                        self.execute_menu_item(label);
+                    if let MenuItem::Item(label, _, _, _, display_override) = &items[item_idx] {
+                        if display_override.is_some() {
+                            self.navigate(label);
+                        } else {
+                            self.execute_menu_item(label);
+                        }
+                        self.menu_active = None;
+                        self.menu_item_hover = None;
+                        self.menu_open_path.clear();
+                    } else if let MenuItem::Submenu(_, children) = &items[item_idx] {
+                        if !children.is_empty() {
+                            self.menu_open_path.push(item_idx);
+                            self.menu_item_hover =
+                                Self::next_selectable_menu_item(children, None, 1);
+                        }
                     }
-                    self.menu_active = None;
-                    self.menu_item_hover = None;
                     self.request_redraw();
                 }
                 true
@@ -4949,6 +5785,7 @@ impl App {
             Key::Named(NamedKey::Escape) => {
                 self.menu_active = None;
                 self.menu_item_hover = None;
+                self.menu_open_path.clear();
                 self.request_redraw();
                 true
             }
@@ -4971,6 +5808,7 @@ impl App {
 
     fn clear_history(&mut self) {
         self.history_entries.clear();
+        self.refresh_history_menu_items();
         self.history.clear();
         self.history_pos = 0;
         let _ = std::fs::remove_file(
@@ -5009,6 +5847,7 @@ impl App {
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             eprintln!("Failed to clear bookmarks: {e}");
         }
+        self.refresh_bookmark_menu_items();
         self.button_hint = Some("Bookmarks cleared".to_string());
         self.request_redraw();
     }
@@ -5017,7 +5856,17 @@ impl App {
         let alt = self.modifiers.alt_key();
         match &event.logical_key {
             Key::Named(NamedKey::F5) => {
-                self.reload();
+                if self.modifiers.shift_key() {
+                    self.hard_reload();
+                } else {
+                    self.reload();
+                }
+                true
+            }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("r") =>
+            {
+                self.hard_reload();
                 true
             }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("r") => {
@@ -5095,6 +5944,19 @@ impl App {
                 self.request_redraw();
                 true
             }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("v") =>
+            {
+                if let Some(text) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    let query: String =
+                        text.chars().filter(|c| *c >= ' ' && *c != '\x7f').collect();
+                    if !query.is_empty() {
+                        let url = resolve_search_or_url(&self.settings, &query);
+                        self.navigate(&url);
+                    }
+                }
+                true
+            }
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("j") => {
                 self.navigate("about:downloads");
                 true
@@ -5106,9 +5968,20 @@ impl App {
             Key::Character(ch)
                 if ctrl && ch.eq_ignore_ascii_case("t") && !self.modifiers.shift_key() =>
             {
-                // Ctrl+T opens the configured homepage in the current window.
-                let home = self.settings.homepage.clone();
-                self.navigate(&home);
+                // Ctrl+T opens the built-in start page.
+                self.navigate("about:home");
+                true
+            }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("o") =>
+            {
+                self.navigate("about:bookmarks");
+                true
+            }
+            Key::Character(ch)
+                if ctrl && self.modifiers.shift_key() && ch.eq_ignore_ascii_case("t") =>
+            {
+                self.reopen_closed_tab();
                 true
             }
             Key::Named(NamedKey::ArrowLeft) if alt => {
@@ -5117,6 +5990,24 @@ impl App {
             }
             Key::Named(NamedKey::ArrowRight) if alt => {
                 self.go_forward();
+                true
+            }
+            Key::Character(ch)
+                if ch == "/"
+                    && !self.address_focused
+                    && self.focused_input.is_none()
+                    && !self.find_bar_visible =>
+            {
+                self.find_bar_visible = true;
+                self.find_query.clear();
+                self.find_cursor_pos = 0;
+                self.find_all_selected = true;
+                self.find_select_start = 0;
+                self.find_select_end = 0;
+                self.find_cursor_blink_start = Instant::now();
+                self.find_cursor_blink_phase = true;
+                self.update_find_matches();
+                self.request_redraw();
                 true
             }
             Key::Named(NamedKey::Escape) if self.context_menu.is_some() => {
@@ -5141,11 +6032,17 @@ impl App {
             }
             Key::Named(NamedKey::Escape) if self.menu_active.is_some() => {
                 self.menu_active = None;
+                self.menu_open_path.clear();
+                self.menu_item_hover = None;
                 self.request_redraw();
                 true
             }
             Key::Named(NamedKey::Escape) if self.images_loading.load(Ordering::SeqCst) => {
                 self.stop_loading();
+                true
+            }
+            Key::Named(NamedKey::Escape) if self.is_fullscreen => {
+                self.toggle_fullscreen();
                 true
             }
             Key::Named(NamedKey::F11) => {
@@ -5319,6 +6216,7 @@ impl App {
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             log::warn!("Failed to save bookmarks: {e}");
         }
+        self.refresh_bookmark_menu_items();
         self.request_redraw();
     }
     fn add_bookmark(&mut self) {
@@ -5340,6 +6238,7 @@ impl App {
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             log::warn!("Failed to save bookmarks: {e}");
         }
+        self.refresh_bookmark_menu_items();
     }
 
     fn record_current_history(&mut self) {
@@ -5348,6 +6247,7 @@ impl App {
         if let Err(e) = save_history(&self.history_entries) {
             log::warn!("Failed to save history: {e}");
         }
+        self.refresh_history_menu_items();
     }
 
     fn update_window_title(&self) {
@@ -5568,7 +6468,7 @@ impl App {
         let mut out = Vec::new();
         for entry in MENU_BAR {
             match entry {
-                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _) => {
+                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _, _) => {
                     let text_w = measure_toolbar_text(label, scale);
                     let width = text_w + pad_x * 2.0;
                     out.push((x, width, *label, Self::item_children(entry)));
@@ -5583,7 +6483,266 @@ impl App {
         const EMPTY: &[MenuItem<'static>] = &[];
         match item {
             MenuItem::Submenu(_, children) => children,
-            MenuItem::Item(_, _, _, _) => EMPTY,
+            MenuItem::Item(_, _, _, _, _) => EMPTY,
+        }
+    }
+
+    /// Return the dropdown items for a top-level menu, including dynamic recent
+    /// entries for History, Bookmarks, and Tools.
+    fn dropdown_items(&self, top_idx: usize) -> Vec<MenuItem<'static>> {
+        let base = Self::item_children(&MENU_BAR[top_idx]);
+        match &MENU_BAR[top_idx] {
+            MenuItem::Submenu("History", _) => self.history_dropdown_items(),
+            MenuItem::Submenu("Bookmarks", _) => self.bookmark_dropdown_items(),
+            MenuItem::Submenu("Tools", _) => self.tools_dropdown_items(),
+            _ => base.to_vec(),
+        }
+    }
+
+    /// Compute the rectangle of a submenu panel given its parent item rect.
+    fn submenu_panel_rect_from_parent(
+        scale: f32,
+        parent_rect: (f32, f32, f32, f32),
+        items: &[MenuItem<'static>],
+        phys_width: f32,
+        phys_height: f32,
+    ) -> (f32, f32, f32, f32) {
+        let line_h = 24.0 * scale;
+        let pad = 14.0 * scale;
+        let check_col = 16.0 * scale;
+        let check_gap = 4.0 * scale;
+        let max_text_w = items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Item(label, shortcut, _, _, display_override) => {
+                    let display = display_override.unwrap_or(label);
+                    let label_w = measure_toolbar_text(display, scale);
+                    let base = check_col + check_gap + label_w;
+                    match shortcut {
+                        Some(shortcut) => base + pad + measure_toolbar_text(*shortcut, scale),
+                        None => base,
+                    }
+                }
+                MenuItem::Submenu(label, _) => {
+                    let label_w = measure_toolbar_text(*label, scale);
+                    check_col + check_gap + label_w + pad + measure_toolbar_text("▶", scale)
+                }
+            })
+            .fold(0.0f32, f32::max);
+        let dw = (max_text_w + pad * 4.0).max(120.0 * scale);
+        let dh = (items.len() as f32 * line_h + 12.0) * scale;
+        let gap = 2.0 * scale;
+        let mut dx = parent_rect.0 + parent_rect.2 + gap;
+        let mut dy = parent_rect.1;
+        if dx + dw > phys_width - gap {
+            dx = (parent_rect.0 - dw - gap).max(gap);
+        }
+        if dy + dh > phys_height - gap {
+            dy = (phys_height - dh - gap).max(gap);
+        }
+        (dx, dy, dw, dh)
+    }
+
+    /// Find the menu item actually under the cursor without auto-opening new
+    /// submenus. The returned tuple is (top-level menu index, path of submenu
+    /// indices from the top-level dropdown down to the containing panel, item
+    /// index inside that panel). Only currently open submenus are checked.
+    fn menu_item_hit_at(
+        &self,
+        scale: f32,
+        phys_x: f32,
+        phys_y: f32,
+        phys_width: f32,
+        phys_height: f32,
+    ) -> Option<(usize, Vec<usize>, usize)> {
+        let top_idx = self.menu_active?;
+        let layout = Self::menu_bar_layout(scale);
+        let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, top_idx, &layout);
+        let line_h = 24.0 * scale;
+        if phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh {
+            let item_idx = ((phys_y - dy - 6.0 * scale) / line_h).floor() as usize;
+            let items = self.dropdown_items(top_idx);
+            if item_idx < items.len() {
+                return Some((top_idx, Vec::new(), item_idx));
+            }
+            return None;
+        }
+
+        let items = self.dropdown_items(top_idx);
+        let mut current_items = items;
+        let mut parent_rect: Option<(f32, f32, f32, f32)> = None;
+        let mut path = Vec::new();
+        for &p in &self.menu_open_path {
+            let item_rect = if let Some(rect) = parent_rect {
+                let (dx, dy, pw, _ph) = rect;
+                (dx, dy + 6.0 * scale + p as f32 * line_h, pw, line_h)
+            } else {
+                (dx, dy + 6.0 * scale + p as f32 * line_h, dw, line_h)
+            };
+            if let MenuItem::Submenu(_, children) = &current_items[p] {
+                let rect = Self::submenu_panel_rect_from_parent(
+                    scale,
+                    item_rect,
+                    children,
+                    phys_width,
+                    phys_height,
+                );
+                if phys_x >= rect.0
+                    && phys_x <= rect.0 + rect.2
+                    && phys_y >= rect.1
+                    && phys_y <= rect.1 + rect.3
+                {
+                    let item_idx = ((phys_y - rect.1 - 6.0 * scale) / line_h).floor() as usize;
+                    if item_idx < children.len() {
+                        return Some((top_idx, path.clone(), item_idx));
+                    }
+                    return None;
+                }
+                parent_rect = Some(rect);
+                current_items = children.to_vec();
+                path.push(p);
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Find the deepest menu item under the cursor, automatically opening a
+    /// submenu when the cursor rests on a folder item. Used for mouse hover.
+    fn menu_hover_at(
+        &self,
+        scale: f32,
+        phys_x: f32,
+        phys_y: f32,
+        phys_width: f32,
+        phys_height: f32,
+    ) -> Option<(usize, Vec<usize>, usize)> {
+        let top_idx = self.menu_active?;
+        let layout = Self::menu_bar_layout(scale);
+        let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, top_idx, &layout);
+        let line_h = 24.0 * scale;
+        if phys_x < dx || phys_x > dx + dw || phys_y < dy || phys_y > dy + dh {
+            return None;
+        }
+        let item_idx = ((phys_y - dy - 6.0 * scale) / line_h).floor() as usize;
+        let items = self.dropdown_items(top_idx);
+        if item_idx >= items.len() {
+            return None;
+        }
+        if let MenuItem::Submenu(_, children) = &items[item_idx] {
+            if !children.is_empty() {
+                let parent_rect = (dx, dy + 6.0 * scale + item_idx as f32 * line_h, dw, line_h);
+                let rect = Self::submenu_panel_rect_from_parent(
+                    scale,
+                    parent_rect,
+                    children,
+                    phys_width,
+                    phys_height,
+                );
+                if phys_x >= rect.0
+                    && phys_x <= rect.0 + rect.2
+                    && phys_y >= rect.1
+                    && phys_y <= rect.1 + rect.3
+                {
+                    if let Some((sub_path, sub_item)) = Self::submenu_hover_at(
+                        scale,
+                        children,
+                        rect,
+                        phys_x,
+                        phys_y,
+                        phys_width,
+                        phys_height,
+                    ) {
+                        let mut path = vec![item_idx];
+                        path.extend(sub_path);
+                        return Some((top_idx, path, sub_item));
+                    }
+                }
+                // Cursor is on a folder but not inside its submenu panel yet;
+                // open the submenu and hover its first selectable child.
+                let first_child = Self::next_selectable_menu_item(children, None, 1).unwrap_or(0);
+                return Some((top_idx, vec![item_idx], first_child));
+            }
+        }
+        Some((top_idx, Vec::new(), item_idx))
+    }
+
+    fn submenu_hover_at(
+        scale: f32,
+        items: &[MenuItem<'static>],
+        panel_rect: (f32, f32, f32, f32),
+        phys_x: f32,
+        phys_y: f32,
+        phys_width: f32,
+        phys_height: f32,
+    ) -> Option<(Vec<usize>, usize)> {
+        let line_h = 24.0 * scale;
+        let (dx, dy, dw, dh) = panel_rect;
+        if phys_x < dx || phys_x > dx + dw || phys_y < dy || phys_y > dy + dh {
+            return None;
+        }
+        let item_idx = ((phys_y - dy - 6.0 * scale) / line_h).floor() as usize;
+        if item_idx >= items.len() {
+            return None;
+        }
+        if let MenuItem::Submenu(_, children) = &items[item_idx] {
+            if !children.is_empty() {
+                let parent_rect = (dx, dy + 6.0 * scale + item_idx as f32 * line_h, dw, line_h);
+                let rect = Self::submenu_panel_rect_from_parent(
+                    scale,
+                    parent_rect,
+                    children,
+                    phys_width,
+                    phys_height,
+                );
+                if phys_x >= rect.0
+                    && phys_x <= rect.0 + rect.2
+                    && phys_y >= rect.1
+                    && phys_y <= rect.1 + rect.3
+                {
+                    if let Some((sub_path, sub_item)) = Self::submenu_hover_at(
+                        scale,
+                        children,
+                        rect,
+                        phys_x,
+                        phys_y,
+                        phys_width,
+                        phys_height,
+                    ) {
+                        let mut path = vec![item_idx];
+                        path.extend(sub_path);
+                        return Some((path, sub_item));
+                    }
+                }
+                let first_child = Self::next_selectable_menu_item(children, None, 1).unwrap_or(0);
+                return Some((vec![item_idx], first_child));
+            }
+        }
+        Some((Vec::new(), item_idx))
+    }
+
+    fn draw_menu_label(
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        label: &str,
+        fg: (u8, u8, u8),
+        accent: (u8, u8, u8),
+        scale: f32,
+        show_accelerator: bool,
+    ) {
+        draw_toolbar_text(pixmap, x, y, label, fg.0, fg.1, fg.2, scale);
+        if show_accelerator {
+            if let Some(c) = label.chars().next() {
+                let before: String = std::iter::once(c).collect();
+                let char_w = measure_toolbar_text(&before, scale);
+                let line_y = y + 3.0 * scale;
+                let line_h = (1.0 * scale).max(1.0);
+                draw_toolbar_rect(
+                    pixmap, x, line_y, char_w, line_h, accent.0, accent.1, accent.2,
+                );
+            }
         }
     }
 
@@ -5593,6 +6752,7 @@ impl App {
         menu_active: Option<usize>,
         cursor_x: f32,
         cursor_y: f32,
+        alt_held: bool,
         theme: &Theme,
     ) {
         let layout = Self::menu_bar_layout(scale);
@@ -5626,7 +6786,16 @@ impl App {
                     bg.1,
                     bg.2,
                 );
-                draw_toolbar_text(full, x + text_pad, text_y, label, fg.0, fg.1, fg.2, scale);
+                Self::draw_menu_label(
+                    full,
+                    x + text_pad,
+                    text_y,
+                    label,
+                    fg,
+                    theme.accent,
+                    scale,
+                    alt_held,
+                );
             } else if hovered {
                 let bg = theme.menu_hover_bg;
                 let fg = theme.menu_hover_fg;
@@ -5641,10 +6810,28 @@ impl App {
                     bg.1,
                     bg.2,
                 );
-                draw_toolbar_text(full, x + text_pad, text_y, label, fg.0, fg.1, fg.2, scale);
+                Self::draw_menu_label(
+                    full,
+                    x + text_pad,
+                    text_y,
+                    label,
+                    fg,
+                    theme.accent,
+                    scale,
+                    alt_held,
+                );
             } else {
                 let fg = theme.chrome_fg;
-                draw_toolbar_text(full, x + text_pad, text_y, label, fg.0, fg.1, fg.2, scale);
+                Self::draw_menu_label(
+                    full,
+                    x + text_pad,
+                    text_y,
+                    label,
+                    fg,
+                    theme.accent,
+                    scale,
+                    alt_held,
+                );
             }
         }
     }
@@ -5654,17 +6841,18 @@ impl App {
         full: &mut Pixmap,
         scale: f32,
         idx: usize,
-        layout: &[(f32, f32, &str, &[MenuItem<'_>])],
+        layout: &[(f32, f32, &str, &[MenuItem<'static>])],
         cursor_x: f32,
         cursor_y: f32,
         kb_hover: Option<usize>,
+        alt_held: bool,
     ) {
-        let (dx, dy, dw, dh) = Self::menu_dropdown_rect(scale, idx, layout);
+        let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, idx, layout);
         let line_h = 24.0 * scale;
         let pad = 14.0 * scale;
         let check_col = 16.0 * scale;
         let check_gap = 4.0 * scale;
-        let (_, _, _label, items) = layout[idx];
+        let items = self.dropdown_items(idx);
         let theme = &self.theme;
         let shadow = theme.menu_shadow;
         let dropdown_bg = theme.dropdown_bg;
@@ -5709,13 +6897,20 @@ impl App {
         } else {
             None
         };
+        let mut open_submenu_path: &[usize] = &self.menu_open_path;
         for (i, item) in items.iter().enumerate() {
             let iy = dy + 6.0 * scale + i as f32 * line_h;
             let item_y = iy + line_h * 0.68;
             let hovered = hover_item == Some(i);
             let label_x = dx + pad + check_col + check_gap;
+            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _));
+            let mut submenu_open = false;
+            if item_is_submenu && !open_submenu_path.is_empty() && open_submenu_path[0] == i {
+                submenu_open = true;
+            }
             match item {
-                MenuItem::Item(label, shortcut, separator_after, _disabled) => {
+                MenuItem::Item(label, shortcut, separator_after, _disabled, display_override) => {
+                    let display = display_override.unwrap_or(label);
                     if hovered {
                         draw_rounded_rect(
                             full,
@@ -5729,37 +6924,42 @@ impl App {
                             dropdown_hover_bg.2,
                         );
                     }
-                    let is_wired = matches!(
-                        *label,
-                        "Back"
-                            | "Forward"
-                            | "Reload"
-                            | "Stop"
-                            | "Home"
-                            | "Add Bookmark"
-                            | "Use Current Page as Homepage"
-                            | "Show Bookmarks"
-                            | "Show All History"
-                            | "Settings"
-                            | "Downloads"
-                            | "Developer Tools"
-                            | "Console"
-                            | "About"
-                            | "Keyboard Shortcuts"
-                            | "Select All"
-                            | "Full Screen"
-                            | "Toggle Theme"
-                            | "Quit"
-                            | "Light"
-                            | "Dark"
-                            | "System"
-                            | "Zoom In"
-                            | "Zoom Out"
-                            | "Reset Zoom"
-                            | "Bookmarks Bar"
-                            | "Save Page As..."
-                            | "Reopen Closed Tab"
-                    );
+                    let is_wired = display_override.is_some()
+                        || matches!(
+                            *label,
+                            "Back"
+                                | "Forward"
+                                | "Reload"
+                                | "Hard Reload"
+                                | "Stop"
+                                | "Home"
+                                | "Add Bookmark"
+                                | "Use Current Page as Homepage"
+                                | "Show Bookmarks"
+                                | "Show All History"
+                                | "Settings"
+                                | "Downloads"
+                                | "Open Downloads Folder"
+                                | "Clear Browsing Data..."
+                                | "Developer Tools"
+                                | "Console"
+                                | "About"
+                                | "Keyboard Shortcuts"
+                                | "Select All"
+                                | "Full Screen"
+                                | "View Page Source"
+                                | "Toggle Theme"
+                                | "Quit"
+                                | "Light"
+                                | "Dark"
+                                | "System"
+                                | "Zoom In"
+                                | "Zoom Out"
+                                | "Reset Zoom"
+                                | "Bookmarks Bar"
+                                | "Save Page As..."
+                                | "Reopen Closed Tab"
+                        );
                     let (r, g, b) = if hovered {
                         (
                             dropdown_hover_fg.0,
@@ -5773,7 +6973,16 @@ impl App {
                         let fg = theme.button_disabled;
                         (fg.0, fg.1, fg.2)
                     };
-                    draw_toolbar_text(full, label_x, item_y, label, r, g, b, scale);
+                    Self::draw_menu_label(
+                        full,
+                        label_x,
+                        item_y,
+                        display,
+                        (r, g, b),
+                        theme.accent,
+                        scale,
+                        alt_held,
+                    );
                     if self.is_menu_item_checked(label) {
                         let check = "✓";
                         let check_w = measure_toolbar_text(check, scale);
@@ -5804,6 +7013,146 @@ impl App {
                     }
                 }
                 MenuItem::Submenu(label, _children) => {
+                    if hovered || submenu_open {
+                        draw_rounded_rect(
+                            full,
+                            dx + 4.0 * scale,
+                            iy,
+                            dw - 8.0 * scale,
+                            line_h,
+                            4.0 * scale,
+                            dropdown_hover_bg.0,
+                            dropdown_hover_bg.1,
+                            dropdown_hover_bg.2,
+                        );
+                    }
+                    let fg: (u8, u8, u8) = if hovered || submenu_open {
+                        dropdown_hover_fg
+                    } else {
+                        theme.chrome_fg
+                    };
+                    Self::draw_menu_label(
+                        full,
+                        label_x,
+                        item_y,
+                        label,
+                        fg,
+                        theme.accent,
+                        scale,
+                        alt_held,
+                    );
+                    let arrow = "▶";
+                    let arrow_w = measure_toolbar_text(arrow, scale);
+                    let arrow_x = dx + dw - pad - arrow_w;
+                    draw_toolbar_text(full, arrow_x, item_y, arrow, fg.0, fg.1, fg.2, scale);
+                    if submenu_open {
+                        let children = *_children;
+                        let parent_rect = (dx, iy, dw, line_h);
+                        let child_path = &open_submenu_path[1.min(open_submenu_path.len())..];
+                        open_submenu_path = &[]; // only the first matching submenu opens this level
+                        Self::draw_submenu_panel(
+                            full,
+                            scale,
+                            cursor_x,
+                            cursor_y,
+                            parent_rect,
+                            children,
+                            child_path,
+                            self.menu_item_hover,
+                            theme,
+                            alt_held,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw a nested submenu panel for an open folder. The panel appears to the
+    /// right of the parent item, clipped to the window when it would overflow.
+    fn draw_submenu_panel(
+        full: &mut Pixmap,
+        scale: f32,
+        cursor_x: f32,
+        cursor_y: f32,
+        parent_rect: (f32, f32, f32, f32),
+        items: &[MenuItem<'static>],
+        open_path: &[usize],
+        kb_hover: Option<usize>,
+        theme: &Theme,
+        alt_held: bool,
+    ) {
+        let line_h = 24.0 * scale;
+        let pad = 14.0 * scale;
+        let check_col = 16.0 * scale;
+        let check_gap = 4.0 * scale;
+        let phys_width = full.width() as f32;
+        let phys_height = full.height() as f32;
+        let (dx, dy, dw, dh) = Self::submenu_panel_rect_from_parent(
+            scale,
+            parent_rect,
+            items,
+            phys_width,
+            phys_height,
+        );
+        let shadow = theme.menu_shadow;
+        let dropdown_bg = theme.dropdown_bg;
+        let dropdown_border = theme.dropdown_border;
+        let dropdown_hover_bg = theme.dropdown_hover_bg;
+        let dropdown_hover_fg = theme.dropdown_hover_fg;
+        draw_shadow_band(full, dx, dy + dh, dw, 5.0 * scale, shadow);
+        draw_rounded_rect(
+            full,
+            dx,
+            dy,
+            dw,
+            dh,
+            8.0 * scale,
+            dropdown_bg.0,
+            dropdown_bg.1,
+            dropdown_bg.2,
+        );
+        draw_rounded_rect_stroke(
+            full,
+            dx,
+            dy,
+            dw,
+            dh,
+            8.0 * scale,
+            1.0,
+            dropdown_border.0,
+            dropdown_border.1,
+            dropdown_border.2,
+        );
+        let cursor_hover =
+            if cursor_x >= dx && cursor_x <= dx + dw && cursor_y >= dy && cursor_y <= dy + dh {
+                let rel_y = cursor_y - dy - 6.0 * scale;
+                let idx = (rel_y / line_h).floor() as usize;
+                if idx < items.len() {
+                    Some(idx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        // Keyboard hover is only meaningful for the currently active (deepest open)
+        // submenu panel, which is the one with no remaining open path below it.
+        let hover_item = cursor_hover.or(if open_path.is_empty() { kb_hover } else { None });
+        let mut open_submenu_path = open_path;
+        for (i, item) in items.iter().enumerate() {
+            let iy = dy + 6.0 * scale + i as f32 * line_h;
+            let item_y = iy + line_h * 0.68;
+            let hovered = hover_item == Some(i);
+            let label_x = dx + pad + check_col + check_gap;
+            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _));
+            let mut submenu_open = false;
+            if item_is_submenu && !open_submenu_path.is_empty() && open_submenu_path[0] == i {
+                submenu_open = true;
+            }
+            match item {
+                MenuItem::Item(label, _shortcut, separator_after, _disabled, display_override) => {
+                    let display = display_override.unwrap_or(label);
                     if hovered {
                         draw_rounded_rect(
                             full,
@@ -5817,43 +7166,118 @@ impl App {
                             dropdown_hover_bg.2,
                         );
                     }
-                    let fg = if hovered {
+                    let (r, g, b) = if hovered {
                         dropdown_hover_fg
                     } else {
                         theme.chrome_fg
                     };
-                    draw_toolbar_text(full, label_x, item_y, label, fg.0, fg.1, fg.2, scale);
+                    Self::draw_menu_label(
+                        full,
+                        label_x,
+                        item_y,
+                        display,
+                        (r, g, b),
+                        theme.accent,
+                        scale,
+                        alt_held,
+                    );
+                    if i + 1 < items.len() && *separator_after {
+                        let sep = theme.toolbar_border;
+                        draw_toolbar_rect(
+                            full,
+                            dx + pad * 0.6,
+                            iy + line_h - 1.0 * scale,
+                            dw - pad * 1.2,
+                            1.0,
+                            sep.0,
+                            sep.1,
+                            sep.2,
+                        );
+                    }
+                }
+                MenuItem::Submenu(label, _children) => {
+                    if hovered || submenu_open {
+                        draw_rounded_rect(
+                            full,
+                            dx + 4.0 * scale,
+                            iy,
+                            dw - 8.0 * scale,
+                            line_h,
+                            4.0 * scale,
+                            dropdown_hover_bg.0,
+                            dropdown_hover_bg.1,
+                            dropdown_hover_bg.2,
+                        );
+                    }
+                    let fg: (u8, u8, u8) = if hovered || submenu_open {
+                        dropdown_hover_fg
+                    } else {
+                        theme.chrome_fg
+                    };
+                    Self::draw_menu_label(
+                        full,
+                        label_x,
+                        item_y,
+                        label,
+                        fg,
+                        theme.accent,
+                        scale,
+                        alt_held,
+                    );
                     let arrow = "▶";
                     let arrow_w = measure_toolbar_text(arrow, scale);
                     let arrow_x = dx + dw - pad - arrow_w;
                     draw_toolbar_text(full, arrow_x, item_y, arrow, fg.0, fg.1, fg.2, scale);
+                    if submenu_open {
+                        let children = *_children;
+                        let parent_rect = (dx, iy, dw, line_h);
+                        let child_path = &open_submenu_path[1.min(open_submenu_path.len())..];
+                        open_submenu_path = &[];
+                        Self::draw_submenu_panel(
+                            full,
+                            scale,
+                            cursor_x,
+                            cursor_y,
+                            parent_rect,
+                            children,
+                            child_path,
+                            kb_hover,
+                            theme,
+                            alt_held,
+                        );
+                    }
                 }
             }
         }
     }
 
-    fn draw_bookmark_overflow_dropdown(
-        full: &mut Pixmap,
+    fn bookmark_dropdown_rect(
         scale: f32,
         phys_width: u32,
         phys_height: u32,
         button_x: f32,
         button_y: f32,
-        menu: &BookmarkOverflowMenu,
-        cursor_x: f32,
-        cursor_y: f32,
-        theme: &Theme,
-    ) {
+        button_w: f32,
+        items_len: usize,
+        align_left: bool,
+    ) -> (f32, f32, f32, f32) {
         let pad = 8.0 * scale;
         let line_h = 24.0 * scale;
         let item_w = (200.0 * scale).min(phys_width as f32 - pad * 2.0);
         let dw = item_w;
-        let dh = (menu.items.len() as f32 * line_h + pad * 2.0)
+        let dh = (items_len as f32 * line_h + pad * 2.0)
             .min((phys_height as f32).max(line_h + pad * 2.0) - button_y - pad * 4.0)
             .max(line_h + pad * 2.0);
-        let mut dx = button_x + 24.0 * scale - dw;
+        let mut dx = if align_left {
+            button_x
+        } else {
+            button_x + 24.0 * scale - dw
+        };
         if dx < pad {
             dx = pad;
+        }
+        if align_left && dx + dw > button_x + button_w {
+            dx = (button_x + button_w - dw).max(pad);
         }
         if dx + dw > phys_width as f32 - pad {
             dx = phys_width as f32 - dw - pad;
@@ -5862,6 +7286,36 @@ impl App {
         if dy + dh > phys_height as f32 - pad {
             dy = (phys_height as f32 - dh - pad).max(pad);
         }
+        (dx, dy, dw, dh)
+    }
+
+    fn draw_bookmark_dropdown(
+        full: &mut Pixmap,
+        scale: f32,
+        phys_width: u32,
+        phys_height: u32,
+        button_x: f32,
+        button_y: f32,
+        button_w: f32,
+        items: &[(String, String)],
+        hover: Option<usize>,
+        align_left: bool,
+        cursor_x: f32,
+        cursor_y: f32,
+        theme: &Theme,
+    ) {
+        let (dx, dy, dw, dh) = Self::bookmark_dropdown_rect(
+            scale,
+            phys_width,
+            phys_height,
+            button_x,
+            button_y,
+            button_w,
+            items.len(),
+            align_left,
+        );
+        let pad = 8.0 * scale;
+        let line_h = 24.0 * scale;
 
         let bg = theme.dropdown_bg;
         let border = theme.dropdown_border;
@@ -5885,16 +7339,16 @@ impl App {
             if cursor_x >= dx && cursor_x <= dx + dw && cursor_y >= dy && cursor_y <= dy + dh {
                 let rel_y = cursor_y - dy - pad;
                 let idx = (rel_y / line_h).floor() as usize;
-                if idx < menu.items.len() {
+                if idx < items.len() {
                     Some(idx)
                 } else {
                     None
                 }
             } else {
-                menu.hover
+                hover
             };
 
-        for (i, (title, _url)) in menu.items.iter().enumerate() {
+        for (i, (title, _url)) in items.iter().enumerate() {
             let iy = dy + pad + i as f32 * line_h;
             if hover_idx == Some(i) {
                 draw_rounded_rect(
@@ -5931,21 +7385,90 @@ impl App {
         }
     }
 
+    fn draw_bookmark_overflow_dropdown(
+        full: &mut Pixmap,
+        scale: f32,
+        phys_width: u32,
+        phys_height: u32,
+        button_x: f32,
+        button_y: f32,
+        menu: &BookmarkOverflowMenu,
+        cursor_x: f32,
+        cursor_y: f32,
+        theme: &Theme,
+    ) {
+        Self::draw_bookmark_dropdown(
+            full,
+            scale,
+            phys_width,
+            phys_height,
+            button_x,
+            button_y,
+            24.0 * scale,
+            &menu.items,
+            menu.hover,
+            false,
+            cursor_x,
+            cursor_y,
+            theme,
+        );
+    }
+
+    fn draw_bookmark_folder_dropdown(
+        full: &mut Pixmap,
+        scale: f32,
+        phys_width: u32,
+        phys_height: u32,
+        menu: &BookmarkFolderMenu,
+        cursor_x: f32,
+        cursor_y: f32,
+        theme: &Theme,
+    ) {
+        Self::draw_bookmark_dropdown(
+            full,
+            scale,
+            phys_width,
+            phys_height,
+            menu.pill_x,
+            menu.pill_y,
+            menu.pill_w,
+            &menu.items,
+            menu.hover,
+            true,
+            cursor_x,
+            cursor_y,
+            theme,
+        );
+    }
+
     fn is_menu_item_checked(&self, item: &str) -> bool {
         match item {
             "Light" => self.settings.theme == incognidium_chrome::ThemeName::Light,
             "Dark" => self.settings.theme == incognidium_chrome::ThemeName::Dark,
             "System" => self.settings.theme == incognidium_chrome::ThemeName::System,
             "Bookmarks Bar" => self.settings.show_bookmarks_bar,
+            "Status Bar" => self.settings.show_status_bar,
+            "Toolbar Hints" => self.settings.show_toolbar_hints,
+            "Full Screen" => self.is_fullscreen,
             _ => false,
         }
     }
     fn menu_dropdown_rect(
+        &self,
         scale: f32,
         idx: usize,
-        layout: &[(f32, f32, &str, &[MenuItem<'_>])],
+        layout: &[(f32, f32, &str, &[MenuItem<'static>])],
     ) -> (f32, f32, f32, f32) {
         let (x, label_w, _label, items) = layout[idx];
+        let items: Vec<MenuItem<'static>> = if _label == "History" {
+            self.history_dropdown_items()
+        } else if _label == "Bookmarks" {
+            self.bookmark_dropdown_items()
+        } else if _label == "Tools" {
+            self.tools_dropdown_items()
+        } else {
+            items.to_vec()
+        };
         let line_h = 24.0 * scale;
         let pad = 14.0 * scale;
         let check_col = 16.0 * scale;
@@ -5953,8 +7476,9 @@ impl App {
         let max_text_w = items
             .iter()
             .map(|item| match item {
-                MenuItem::Item(label, shortcut, _, _) => {
-                    let label_w = measure_toolbar_text(*label, scale);
+                MenuItem::Item(label, shortcut, _, _, display_override) => {
+                    let display = display_override.unwrap_or(label);
+                    let label_w = measure_toolbar_text(display, scale);
                     let base = check_col + check_gap + label_w;
                     match shortcut {
                         Some(shortcut) => base + pad + measure_toolbar_text(*shortcut, scale),
@@ -6018,6 +7542,7 @@ impl App {
         full: &mut Pixmap,
         scale: f32,
         phys_width: u32,
+        status_bar_h: f32,
         query: &str,
         match_count: usize,
         current: usize,
@@ -6033,7 +7558,7 @@ impl App {
         let pad = 8.0 * scale;
         let bar_w = (360.0 * scale).min(phys_width as f32);
         let x = phys_width as f32 - bar_w - pad;
-        let y = full.height() as f32 - (STATUS_BAR_HEIGHT as f32 * scale) - h;
+        let y = full.height() as f32 - status_bar_h - h;
         let bg = theme.dropdown_bg;
         let border = theme.dropdown_border;
         let fg = theme.chrome_fg;
@@ -6284,6 +7809,7 @@ impl App {
     }
 
     fn draw_console_overlay(
+        &self,
         full: &mut Pixmap,
         scale: f32,
         phys_width: u32,
@@ -6299,12 +7825,12 @@ impl App {
             .min(phys_width as f32 - pad * 2.0)
             .max(120.0);
         let overlay_h = (240.0 * scale)
-            .min(phys_height as f32 - CHROME_HEIGHT as f32 * scale - pad * 2.0)
+            .min(phys_height as f32 - self.chrome_height() as f32 * scale - pad * 2.0)
             .max(80.0);
         let x = phys_width as f32 - overlay_w - pad;
         // Position the logger at the bottom of the window, above the status bar,
         // so it sits below the page viewport rather than overlapping content.
-        let y = phys_height as f32 - STATUS_BAR_HEIGHT as f32 * scale - overlay_h - pad;
+        let y = phys_height as f32 - self.status_bar_height() as f32 * scale - overlay_h - pad;
         let bg = theme.dropdown_bg;
         let border = theme.dropdown_border;
         let fg = theme.chrome_fg;
@@ -6456,8 +7982,17 @@ impl App {
     ) {
         let pad = 8.0 * scale;
         let line_h = 24.0 * scale;
+        let sep_h = 8.0 * scale;
         let item_w = (180.0 * scale).min(phys_width as f32 - pad * 2.0);
-        let menu_h = menu.items.len() as f32 * line_h + pad * 2.0;
+        let menu_h: f32 = menu
+            .items
+            .iter()
+            .map(|item| match item {
+                ContextMenuItem::Item(_) => line_h,
+                ContextMenuItem::Separator => sep_h,
+            })
+            .sum::<f32>()
+            + pad * 2.0;
         let mut x = menu.x;
         let mut y = menu.y;
         // Keep menu inside the window.
@@ -6484,31 +8019,50 @@ impl App {
             border.1,
             border.2,
         );
+        let mut cy = y + pad;
         for (i, item) in menu.items.iter().enumerate() {
-            let iy = y + pad + i as f32 * line_h;
-            if menu.hover == Some(i) {
-                draw_rounded_rect(
-                    full,
-                    x + 2.0 * scale,
-                    iy,
-                    item_w - 4.0 * scale,
-                    line_h,
-                    3.0 * scale,
-                    hover_bg.0,
-                    hover_bg.1,
-                    hover_bg.2,
-                );
+            match item {
+                ContextMenuItem::Item(label) => {
+                    if menu.hover == Some(i) {
+                        draw_rounded_rect(
+                            full,
+                            x + 2.0 * scale,
+                            cy,
+                            item_w - 4.0 * scale,
+                            line_h,
+                            3.0 * scale,
+                            hover_bg.0,
+                            hover_bg.1,
+                            hover_bg.2,
+                        );
+                    }
+                    draw_toolbar_text(
+                        full,
+                        x + pad,
+                        cy + line_h * 0.68,
+                        label,
+                        fg.0,
+                        fg.1,
+                        fg.2,
+                        scale,
+                    );
+                    cy += line_h;
+                }
+                ContextMenuItem::Separator => {
+                    let sep_y = cy + sep_h * 0.5;
+                    draw_toolbar_rect(
+                        full,
+                        x + pad,
+                        sep_y,
+                        item_w - pad * 2.0,
+                        1.0,
+                        border.0,
+                        border.1,
+                        border.2,
+                    );
+                    cy += sep_h;
+                }
             }
-            draw_toolbar_text(
-                full,
-                x + pad,
-                iy + line_h * 0.68,
-                item,
-                fg.0,
-                fg.1,
-                fg.2,
-                scale,
-            );
         }
     }
 
@@ -6535,8 +8089,17 @@ impl App {
     ) -> Option<usize> {
         let pad = 8.0 * scale;
         let line_h = 24.0 * scale;
+        let sep_h = 8.0 * scale;
         let item_w = (180.0 * scale).min(phys_width - pad * 2.0);
-        let menu_h = menu.items.len() as f32 * line_h + pad * 2.0;
+        let menu_h: f32 = menu
+            .items
+            .iter()
+            .map(|item| match item {
+                ContextMenuItem::Item(_) => line_h,
+                ContextMenuItem::Separator => sep_h,
+            })
+            .sum::<f32>()
+            + pad * 2.0;
         let mut x = menu.x;
         let mut y = menu.y;
         if x + item_w + pad > phys_width {
@@ -6546,29 +8109,44 @@ impl App {
             y = phys_height - menu_h - pad;
         }
         if phys_x >= x && phys_x <= x + item_w && phys_y >= y && phys_y <= y + menu_h {
-            let idx = ((phys_y - y - pad) / line_h).floor() as usize;
-            if idx < menu.items.len() {
-                return Some(idx);
+            let mut row_y = y + pad;
+            for (i, item) in menu.items.iter().enumerate() {
+                let row_h = match item {
+                    ContextMenuItem::Item(_) => line_h,
+                    ContextMenuItem::Separator => sep_h,
+                };
+                if phys_y >= row_y && phys_y < row_y + row_h {
+                    return match item {
+                        ContextMenuItem::Item(_) => Some(i),
+                        ContextMenuItem::Separator => None,
+                    };
+                }
+                row_y += row_h;
             }
         }
         None
     }
 
-    fn execute_context_menu_item(&mut self, item: &str) {
+    fn execute_context_menu_item(&mut self, item: ContextMenuItem) {
+        let label = match item {
+            ContextMenuItem::Item(label) => label,
+            ContextMenuItem::Separator => return,
+        };
         let is_address_bar = self
             .context_menu
             .as_ref()
             .map(|m| m.address_bar)
             .unwrap_or(false);
         if is_address_bar {
-            self.execute_address_bar_context_menu_item(item);
+            self.execute_address_bar_context_menu_item(label);
             return;
         }
-        match item {
+        match label {
             "Back" => self.go_back(),
             "Forward" => self.go_forward(),
             "Reload" => self.reload(),
             "Stop" => self.stop_loading(),
+            "Reopen Closed Tab" => self.reopen_closed_tab(),
             "Open Link" => {
                 if let Some(ref href) = self.context_menu.as_ref().and_then(|m| m.link_href.clone())
                 {
@@ -6586,6 +8164,16 @@ impl App {
                         let _ = cb.set_text(resolved);
                     }
                     self.button_hint = Some("Link address copied".to_string());
+                    self.request_redraw();
+                }
+            }
+            "Copy Link Text" => {
+                if let Some(ref text) = self.context_menu.as_ref().and_then(|m| m.link_text.clone())
+                {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let _ = cb.set_text(text.clone());
+                    }
+                    self.button_hint = Some("Link text copied".to_string());
                     self.request_redraw();
                 }
             }
@@ -6625,6 +8213,28 @@ impl App {
                     }
                 }
             }
+            "Copy Image" => {
+                if let Some(ref src) = self.context_menu.as_ref().and_then(|m| m.image_src.clone())
+                {
+                    let resolved =
+                        resolve_url(&self.current_url, src).unwrap_or_else(|_| src.clone());
+                    if let Some(img) = self.image_cache.get(&resolved).cloned() {
+                        if let Some(cb) = self.clipboard.as_mut() {
+                            let clip_img = arboard::ImageData {
+                                width: img.width as usize,
+                                height: img.height as usize,
+                                bytes: std::borrow::Cow::Owned(img.pixels),
+                            };
+                            let _ = cb.set_image(clip_img);
+                        }
+                        self.button_hint = Some("Image copied".to_string());
+                    } else {
+                        self.button_hint = Some("Image not loaded yet".to_string());
+                    }
+                    self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.request_redraw();
+                }
+            }
             "Copy Image Address" => {
                 if let Some(ref src) = self.context_menu.as_ref().and_then(|m| m.image_src.clone())
                 {
@@ -6657,6 +8267,9 @@ impl App {
             "Save Page As..." => {
                 self.save_current_page();
             }
+            "View Page Source" => {
+                self.navigate("about:source");
+            }
             "Cut" => {
                 if let Some(selected) = self.address_selection_text() {
                     if let Some(cb) = self.clipboard.as_mut() {
@@ -6666,6 +8279,13 @@ impl App {
                     self.button_hint = Some("Cut".to_string());
                     self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
                     self.request_redraw();
+                }
+            }
+            "Search for Selection" => {
+                if !self.selection.text.is_empty() {
+                    let query = self.selection.text.clone();
+                    let url = resolve_search_or_url(&self.settings, &query);
+                    self.navigate(&url);
                 }
             }
             "Copy" => {
@@ -6713,10 +8333,21 @@ impl App {
                 }
             }
             "Select All" => {
-                self.address_all_selected = true;
-                self.address_select_start = 0;
-                self.address_select_end = self.address_text.len();
-                self.cursor_pos = self.address_text.len();
+                let is_address_bar = self
+                    .context_menu
+                    .as_ref()
+                    .map(|m| m.address_bar)
+                    .unwrap_or(false);
+                if is_address_bar {
+                    self.address_all_selected = true;
+                    self.address_select_start = 0;
+                    self.address_select_end = self.address_text.len();
+                    self.cursor_pos = self.address_text.len();
+                } else {
+                    self.selection.select_all_page();
+                    let text = self.selection.collect_text(&self.flat_boxes);
+                    self.selection.text = text;
+                }
                 self.request_redraw();
             }
             _ => {}
@@ -6824,6 +8455,272 @@ impl App {
         self.request_redraw();
     }
 
+    fn leak_string(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// Rebuild the cached recent-history menu items shown in the History dropdown.
+    fn refresh_history_menu_items(&mut self) {
+        const MAX_RECENT: usize = 10;
+        let mut items = Vec::new();
+        for h in self.history_entries.iter().rev().take(MAX_RECENT) {
+            let url = Self::leak_string(h.url.clone());
+            let title_raw = h.title.trim();
+            let title = if title_raw.is_empty() {
+                url
+            } else {
+                Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
+            };
+            items.push(MenuItem::Item(url, None, false, false, Some(title)));
+        }
+        if let Some(last) = items.last_mut() {
+            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+                *sep = true;
+            }
+        }
+        self.history_menu_items = items;
+    }
+
+    fn truncate_display(s: &str, max_chars: usize) -> String {
+        let count = s.chars().count();
+        if count <= max_chars {
+            s.to_string()
+        } else {
+            let mut out = String::with_capacity(max_chars);
+            for (i, c) in s.chars().enumerate() {
+                if i >= max_chars - 1 {
+                    break;
+                }
+                out.push(c);
+            }
+            out.push('…');
+            out
+        }
+    }
+
+    /// Return the History menu children, with recent entries inserted after the
+    /// static navigation items and before Show All History.
+    fn history_dropdown_items(&self) -> Vec<MenuItem<'static>> {
+        let base = MENU_BAR
+            .iter()
+            .find_map(|entry| match entry {
+                MenuItem::Submenu("History", children) => Some(*children),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let mut children = base.to_vec();
+        if self.history_menu_items.is_empty() {
+            children.splice(
+                3..3,
+                [MenuItem::Item("No recent history", None, false, true, None)],
+            );
+        } else {
+            children.splice(3..3, self.history_menu_items.iter().copied());
+        }
+        children
+    }
+
+    /// Rebuild the cached bookmark menu tree shown in the Bookmarks dropdown.
+    ///
+    /// Folders become submenus; uncategorized bookmarks are listed directly.
+    /// Each item carries an internal path tag so clicks can open submenus or
+    /// navigate without relying on labels.
+    fn refresh_bookmark_menu_items(&mut self) {
+        const MAX_RECENT: usize = 10;
+        let mut root: Vec<MenuItem<'static>> = Vec::new();
+
+        // Collect recent uncategorized bookmarks for the top level.
+        for b in self.bookmarks.iter().rev().take(MAX_RECENT) {
+            if b.folder
+                .as_deref()
+                .map(|f| f.trim())
+                .unwrap_or("")
+                .is_empty()
+            {
+                let url = Self::leak_string(b.url.clone());
+                let title_raw = b.title.trim();
+                let title = if title_raw.is_empty() {
+                    url
+                } else {
+                    Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
+                };
+                root.push(MenuItem::Item(url, None, false, false, Some(title)));
+            }
+        }
+
+        // Collect folders in the order they first appear among recent bookmarks.
+        let mut seen_folders: Vec<&str> = Vec::new();
+        for b in self.bookmarks.iter().rev().take(MAX_RECENT) {
+            let folder = b.folder.as_deref().map(|f| f.trim()).unwrap_or("");
+            if folder.is_empty() {
+                continue;
+            }
+            if seen_folders.contains(&folder) {
+                continue;
+            }
+            seen_folders.push(folder);
+
+            let mut children: Vec<MenuItem<'static>> = Vec::new();
+            for fb in self.bookmarks.iter().rev() {
+                if fb.folder.as_deref().map(|f| f.trim()).unwrap_or("") == folder {
+                    let url = Self::leak_string(fb.url.clone());
+                    let title_raw = fb.title.trim();
+                    let title = if title_raw.is_empty() {
+                        url
+                    } else {
+                        Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
+                    };
+                    children.push(MenuItem::Item(url, None, false, false, Some(title)));
+                }
+            }
+            if !children.is_empty() {
+                let label = Self::leak_string(Self::truncate_display(folder, 60).to_string());
+                root.push(MenuItem::Submenu(label, Self::leak_menu_slice(children)));
+            }
+        }
+
+        if let Some(last) = root.last_mut() {
+            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+                *sep = true;
+            }
+        }
+        self.bookmark_menu_items = root;
+    }
+
+    fn leak_menu_slice(items: Vec<MenuItem<'static>>) -> &'static [MenuItem<'static>] {
+        let boxed: Box<[MenuItem<'static>]> = items.into_boxed_slice();
+        Box::leak(boxed)
+    }
+
+    /// Return the Bookmarks menu children, with the folder tree inserted after the
+    /// static navigation items and before Import/Export.
+    fn bookmark_dropdown_items(&self) -> Vec<MenuItem<'static>> {
+        let base = MENU_BAR
+            .iter()
+            .find_map(|entry| match entry {
+                MenuItem::Submenu("Bookmarks", children) => Some(*children),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let mut children = base.to_vec();
+        if self.bookmark_menu_items.is_empty() {
+            children.splice(
+                3..3,
+                [MenuItem::Item("No bookmarks yet", None, false, true, None)],
+            );
+        } else {
+            children.splice(3..3, self.bookmark_menu_items.iter().copied());
+        }
+        children
+    }
+
+    /// Rebuild the cached recent-download items shown in the Tools dropdown.
+    fn refresh_download_menu_items(&mut self) {
+        const MAX_RECENT: usize = 10;
+        let mut items = Vec::new();
+        for (idx, d) in self
+            .downloads
+            .items()
+            .iter()
+            .enumerate()
+            .rev()
+            .take(MAX_RECENT)
+        {
+            let url = Self::leak_string(format!("about:downloads?show={}", idx));
+            let display = if d.filename.is_empty() {
+                &d.url
+            } else {
+                &d.filename
+            };
+            let display = Self::leak_string(Self::truncate_display(display, 60).to_string());
+            items.push(MenuItem::Item(url, None, false, false, Some(display)));
+        }
+        if let Some(last) = items.last_mut() {
+            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+                *sep = true;
+            }
+        }
+        self.download_menu_items = items;
+        // Keep the downloads badge/toolbar in sync.
+        self.request_redraw();
+    }
+
+    /// Return the Tools menu children, with recent downloads inserted after the
+    /// static file actions and before Toolbar Hints.
+    fn tools_dropdown_items(&self) -> Vec<MenuItem<'static>> {
+        let base = MENU_BAR
+            .iter()
+            .find_map(|entry| match entry {
+                MenuItem::Submenu("Tools", children) => Some(*children),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let mut children = base.to_vec();
+        // Static Tools items: Settings(0), Downloads(1), Open Downloads Folder(2),
+        // Clear Browsing Data...(3), separator(4).
+        if self.download_menu_items.is_empty() {
+            children.splice(
+                4..4,
+                [MenuItem::Item(
+                    "No recent downloads",
+                    None,
+                    false,
+                    true,
+                    None,
+                )],
+            );
+        } else {
+            children.splice(4..4, self.download_menu_items.iter().copied());
+        }
+        children
+    }
+
+    /// Move the cursor to the start of the previous word in a character slice.
+    fn prev_word_boundary(chars: &[char], pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let mut i = pos;
+        // Skip trailing whitespace.
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        let first_is_alnum = chars[i - 1].is_alphanumeric();
+        while i > 0
+            && ((first_is_alnum && chars[i - 1].is_alphanumeric())
+                || (!first_is_alnum && !chars[i - 1].is_whitespace()))
+        {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Move the cursor to the end of the next word in a character slice.
+    fn next_word_boundary(chars: &[char], pos: usize) -> usize {
+        if pos >= chars.len() {
+            return chars.len();
+        }
+        let mut i = pos;
+        // Skip leading whitespace.
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return chars.len();
+        }
+        let first_is_alnum = chars[i].is_alphanumeric();
+        while i < chars.len()
+            && ((first_is_alnum && chars[i].is_alphanumeric())
+                || (!first_is_alnum && !chars[i].is_whitespace()))
+        {
+            i += 1;
+        }
+        i
+    }
+
     fn add_bookmark_with_url(&mut self, url: &str, title: &str) {
         let trimmed = title.trim();
         let display_title = if trimmed.is_empty() { url } else { trimmed };
@@ -6842,6 +8739,7 @@ impl App {
         if let Err(e) = save_bookmarks(&self.bookmarks) {
             eprintln!("Failed to save bookmarks: {e}");
         }
+        self.refresh_bookmark_menu_items();
     }
 
     /// Copy the current bookmarks as JSON to the clipboard for backup or migration.
@@ -6906,6 +8804,7 @@ impl App {
                 if let Err(e) = save_bookmarks(&self.bookmarks) {
                     eprintln!("Failed to save imported bookmarks: {e}");
                 }
+                self.refresh_bookmark_menu_items();
                 self.layout_dirty = true;
                 self.button_hint = Some(format!("Imported {imported} bookmarks"));
             }
@@ -6990,6 +8889,49 @@ impl App {
         }
         Some((dx, dy, dw, dh))
     }
+
+    fn bookmark_folder_dropdown_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let menu = self.bookmark_folder_menu.as_ref()?;
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            * self.zoom_factor;
+        let phys_width = self.window.as_ref()?.inner_size().width;
+        let phys_height = self.window.as_ref()?.inner_size().height;
+        Some(Self::bookmark_dropdown_rect(
+            scale,
+            phys_width,
+            phys_height,
+            menu.pill_x,
+            menu.pill_y,
+            menu.pill_w,
+            menu.items.len(),
+            true,
+        ))
+    }
+
+    fn bookmark_folder_item_at(&self, phys_x: f32, phys_y: f32) -> Option<usize> {
+        let menu = self.bookmark_folder_menu.as_ref()?;
+        let (dx, dy, dw, dh) = self.bookmark_folder_dropdown_rect()?;
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            * self.zoom_factor;
+        let pad = 8.0 * scale;
+        let line_h = 24.0 * scale;
+        if phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh {
+            let idx = ((phys_y - dy - pad) / line_h).floor() as usize;
+            if idx < menu.items.len() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn handle_menu_bar_click(&mut self, x: f32, y: f32) -> bool {
         let scale = self
             .window
@@ -6997,19 +8939,35 @@ impl App {
             .map(|w| w.scale_factor() as f32)
             .unwrap_or(1.0)
             * self.zoom_factor;
+        // Clicking the menu bar dismisses any open bookmark dropdowns.
+        self.bookmark_overflow_menu = None;
+        self.bookmark_folder_menu = None;
         let layout = Self::menu_bar_layout(scale);
         // Check dropdown first if a menu is open
         if let Some(idx) = self.menu_active {
-            let (dx, dy, dw, dh) = Self::menu_dropdown_rect(scale, idx, &layout);
+            let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, idx, &layout);
             let line_h = 24.0 * scale;
             let inside_dropdown = x >= dx && x <= dx + dw && y >= dy && y <= dy + dh;
             if inside_dropdown {
                 let rel_y = y - dy - 6.0 * scale;
                 let item_idx = (rel_y / line_h).floor() as usize;
-                let (_, _, _, items) = layout[idx];
+                let (_, _, label, items) = layout[idx];
+                let items: Vec<MenuItem<'static>> = if label == "History" {
+                    self.history_dropdown_items()
+                } else if label == "Bookmarks" {
+                    self.bookmark_dropdown_items()
+                } else if label == "Tools" {
+                    self.tools_dropdown_items()
+                } else {
+                    items.to_vec()
+                };
                 if item_idx < items.len() {
-                    if let MenuItem::Item(label, _, _, _) = items[item_idx] {
-                        self.execute_menu_item(label);
+                    if let MenuItem::Item(label, _, _, _, display_override) = items[item_idx] {
+                        if display_override.is_some() {
+                            self.navigate(label);
+                        } else {
+                            self.execute_menu_item(label);
+                        }
                     }
                 }
                 self.menu_active = None;
@@ -7046,6 +9004,7 @@ impl App {
             "Back" => self.go_back(),
             "Forward" => self.go_forward(),
             "Reload" => self.reload(),
+            "Hard Reload" => self.hard_reload(),
             "Stop" => self.stop_loading(),
             "Home" => {
                 let home = self.settings.homepage.clone();
@@ -7058,9 +9017,9 @@ impl App {
                 self.navigate(&home);
             }
             "New Tab" => {
-                // Ctrl+T opens the configured homepage in the current window.
-                let home = self.settings.homepage.clone();
-                self.navigate(&home);
+                // Ctrl+T opens the built-in start page so users get search,
+                // bookmarks, history, and recently closed tabs at a glance.
+                self.navigate("about:home");
             }
             "Open Location..." => self.focus_address_bar(),
             "Close Window" => {
@@ -7105,6 +9064,51 @@ impl App {
             "Reopen Closed Tab" => self.reopen_closed_tab(),
             "Settings" => self.navigate("about:settings"),
             "Downloads" => self.navigate("about:downloads"),
+            "Find" => {
+                if self.find_bar_visible {
+                    self.close_find_bar();
+                } else {
+                    self.find_bar_visible = true;
+                    self.find_cursor_pos = self.find_query.len();
+                    self.find_all_selected = false;
+                    self.find_select_start = 0;
+                    self.find_select_end = 0;
+                    self.find_cursor_blink_start = Instant::now();
+                    self.find_cursor_blink_phase = true;
+                }
+                self.request_redraw();
+            }
+            "Find Next" => {
+                if !self.find_matches.is_empty() {
+                    self.find_current = (self.find_current + 1) % self.find_matches.len();
+                    self.scroll_to_find_match();
+                }
+            }
+            "Find Previous" => {
+                if !self.find_matches.is_empty() {
+                    self.find_current = if self.find_current == 0 {
+                        self.find_matches.len() - 1
+                    } else {
+                        self.find_current - 1
+                    };
+                    self.scroll_to_find_match();
+                }
+            }
+            "Open Downloads Folder" => self.open_downloads_folder(),
+            "Clear Browsing Data..." => self.navigate("about:clear-data"),
+            "Toolbar Hints" => {
+                self.settings.show_toolbar_hints = !self.settings.show_toolbar_hints;
+                if let Err(e) = save_settings(&self.settings) {
+                    eprintln!("Failed to save settings: {e}");
+                }
+                self.button_hint = Some(if self.settings.show_toolbar_hints {
+                    "Toolbar hints enabled".to_string()
+                } else {
+                    "Toolbar hints disabled".to_string()
+                });
+                self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
+                self.request_redraw();
+            }
             "Developer Tools" => self.navigate("about:source"),
             "Console" => {
                 self.console_visible = !self.console_visible;
@@ -7114,6 +9118,14 @@ impl App {
 
             "Bookmarks Bar" => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+                if let Err(e) = save_settings(&self.settings) {
+                    eprintln!("Failed to save settings: {e}");
+                }
+                self.layout_dirty = true;
+                self.request_redraw();
+            }
+            "Status Bar" => {
+                self.settings.show_status_bar = !self.settings.show_status_bar;
                 if let Err(e) = save_settings(&self.settings) {
                     eprintln!("Failed to save settings: {e}");
                 }
@@ -7130,6 +9142,7 @@ impl App {
             "Zoom Out" => self.zoom_out(),
             "Reset Zoom" => self.zoom_reset(),
             "Full Screen" => self.toggle_fullscreen(),
+            "View Page Source" => self.navigate("about:source"),
             "Save Page As..." => self.save_current_page(),
             "Select All" => {
                 if self.address_focused {
@@ -7220,7 +9233,6 @@ impl App {
         match button {
             ToolbarButton::Back => self.go_back(),
             ToolbarButton::Forward => self.go_forward(),
-            ToolbarButton::Stop => self.stop_loading(),
             ToolbarButton::Reload => {
                 if self.images_loading.load(Ordering::SeqCst) {
                     self.stop_loading();
@@ -7306,7 +9318,7 @@ impl App {
                 .as_ref()
                 .map(|w| {
                     let size = w.inner_size();
-                    size.height.saturating_sub(CHROME_HEIGHT) as f32
+                    size.height.saturating_sub(self.chrome_height()) as f32
                 })
                 .unwrap_or(600.0);
             let target_top = y - viewport_height * 0.3;
@@ -7342,6 +9354,25 @@ impl App {
         let custom_dir = self.settings.downloads_dir.as_deref();
         self.downloads
             .start(url, suggested_name, &self.current_url, custom_dir);
+        self.refresh_download_menu_items();
+    }
+
+    fn open_downloads_folder(&mut self) {
+        let dir = self
+            .settings
+            .downloads_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| downloads_dir(None));
+        match open_path(&dir) {
+            Err(e) => {
+                self.button_hint = Some(format!("Open folder failed: {e}"));
+            }
+            Ok(_) => {
+                self.button_hint = Some(format!("Opened {}", dir.display()));
+            }
+        }
+        self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
         self.request_redraw();
     }
 }
@@ -7508,6 +9539,8 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(_) => {
                 self.save_window_geometry_if_needed();
+                self.bookmark_overflow_menu = None;
+                self.bookmark_folder_menu = None;
                 self.render();
                 self.request_redraw();
             }
@@ -7556,25 +9589,62 @@ impl ApplicationHandler for App {
                         self.request_redraw();
                     }
                 }
+                // Update bookmarks folder dropdown hover state.
+                let folder_hover = self.bookmark_folder_menu.as_ref().and_then(|_| {
+                    self.bookmark_folder_item_at(position.x as f32, position.y as f32)
+                });
+                if let Some(ref mut menu) = self.bookmark_folder_menu {
+                    if menu.hover != folder_hover {
+                        menu.hover = folder_hover;
+                        self.request_redraw();
+                    }
+                }
                 // Update menu dropdown hover state when a top-level menu is open.
                 if let Some(idx) = self.menu_active {
                     let phys_x = position.x as f32;
                     let phys_y = position.y as f32;
                     let layout = Self::menu_bar_layout(scale);
-                    let (dx, dy, dw, dh) = Self::menu_dropdown_rect(scale, idx, &layout);
-                    let line_h = 24.0 * scale;
-                    let new_hover =
-                        if phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh {
-                            let rel_y = phys_y - dy - 6.0 * scale;
-                            let item_idx = (rel_y / line_h).floor() as usize;
-                            let (_, _, _, items) = layout[idx];
-                            (item_idx < items.len()).then_some(item_idx)
-                        } else {
-                            None
-                        };
-                    if self.menu_item_hover != new_hover {
-                        self.menu_item_hover = new_hover;
-                        self.request_redraw();
+                    // Hovering a different menu-bar label while a menu is open
+                    // switches to that menu, matching standard menu-bar behavior.
+                    if phys_y >= 0.0 && phys_y <= MENU_BAR_HEIGHT as f32 * scale {
+                        if let Some(new_idx) = layout
+                            .iter()
+                            .position(|(x, w, _, _)| phys_x >= *x && phys_x <= x + w)
+                        {
+                            if new_idx != idx {
+                                self.menu_active = Some(new_idx);
+                                self.menu_open_path.clear();
+                                self.menu_item_hover = Self::next_selectable_menu_item(
+                                    Self::item_children(&MENU_BAR[new_idx]),
+                                    None,
+                                    1,
+                                );
+                                self.request_redraw();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((_, path, item_idx)) =
+                        self.menu_hover_at(scale, phys_x, phys_y, phys_width, phys_height)
+                    {
+                        if self.menu_item_hover != Some(item_idx) || self.menu_open_path != path {
+                            self.menu_open_path = path;
+                            self.menu_item_hover = Some(item_idx);
+                            self.request_redraw();
+                        }
+                    } else {
+                        let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, idx, &layout);
+                        let inside_dropdown =
+                            phys_x >= dx && phys_x <= dx + dw && phys_y >= dy && phys_y <= dy + dh;
+                        let changed =
+                            self.menu_item_hover.is_some() || !self.menu_open_path.is_empty();
+                        self.menu_item_hover = None;
+                        if !inside_dropdown {
+                            self.menu_open_path.clear();
+                        }
+                        if changed {
+                            self.request_redraw();
+                        }
                     }
                 }
                 let logical_x = position.x as f32 / scale;
@@ -7600,6 +9670,35 @@ impl ApplicationHandler for App {
                                 address_bar_cursor_index(&self.address_text, logical_x, scale);
                             self.address_select_end = idx;
                             self.cursor_pos = idx;
+                            self.request_redraw();
+                            return;
+                        }
+                    }
+                    // Drag-to-select inside the find bar.
+                    if self.mouse_down && self.find_bar_visible {
+                        let phys_width = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.inner_size().width)
+                            .unwrap_or(1400);
+                        let phys_height = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.inner_size().height)
+                            .unwrap_or(900);
+                        let (idx, in_text) = find_bar_cursor_index(
+                            &self.find_query,
+                            position.x as f32,
+                            position.y as f32,
+                            scale,
+                            self.status_bar_height(),
+                            phys_width,
+                            phys_height,
+                        );
+                        if in_text {
+                            self.find_select_end = idx;
+                            self.find_cursor_pos = idx;
+                            self.find_all_selected = false;
                             self.request_redraw();
                             return;
                         }
@@ -7771,7 +9870,15 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 10.0,
                 };
-                self.handle_scroll(dy);
+                if self.modifiers.control_key() {
+                    if dy > 0.0 {
+                        self.zoom_in();
+                    } else if dy < 0.0 {
+                        self.zoom_out();
+                    }
+                } else {
+                    self.handle_scroll(dy);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(&event);
@@ -7810,7 +9917,7 @@ impl ApplicationHandler for App {
         // completion/failure hints transiently in the status bar.
         let completed = self.downloads.drain_updates();
         if !completed.is_empty() {
-            self.request_redraw();
+            self.refresh_download_menu_items();
             for (filename, status) in completed {
                 let hint = match status {
                     chrome_ui::DownloadStatus::Done => format!("Download complete: {filename}"),
@@ -8324,6 +10431,56 @@ fn address_word_range(text: &str, idx: usize) -> (usize, usize) {
 #[allow(clippy::too_many_arguments)]
 /// Map a click x-coordinate (logical px) inside the address bar to the nearest
 /// character index in `text`, accounting for the leading lock icon and padding.
+fn find_bar_cursor_index(
+    query: &str,
+    phys_x: f32,
+    phys_y: f32,
+    scale: f32,
+    status_bar_h: u32,
+    phys_width: u32,
+    phys_height: u32,
+) -> (usize, bool) {
+    let h = 32.0 * scale;
+    let pad = 8.0 * scale;
+    let window_w = phys_width as f32;
+    let bar_w = (360.0 * scale).min(window_w);
+    let x = window_w - bar_w - pad;
+    let y = phys_height as f32 - status_bar_h as f32 * scale - h;
+    // Accept the whole bar area, not just the text box, so the field feels clickable.
+    if phys_x < x || phys_x > x + bar_w || phys_y < y || phys_y > y + h {
+        return (0, false);
+    }
+    let btn_size = h * 0.55;
+    let gap = 4.0 * scale;
+    let close_x = x + bar_w - pad - btn_size;
+    let case_x = close_x - btn_size - gap;
+    let next_x = case_x - btn_size - gap;
+    let prev_x = next_x - btn_size - gap;
+    let text_x = x + pad;
+    let max_text_w = prev_x - x - pad * 2.0;
+    let rel = (phys_x - text_x).max(0.0);
+    let mut visible = query.to_string();
+    while measure_toolbar_text(&visible, scale) > max_text_w && visible.len() > 1 {
+        visible.remove(0);
+    }
+    let trim_chars = query
+        .chars()
+        .count()
+        .saturating_sub(visible.chars().count());
+    if rel <= 0.0 {
+        return (trim_chars, true);
+    }
+    let mut acc = 0.0f32;
+    for (i, ch) in visible.chars().enumerate() {
+        let adv = measure_toolbar_text(&ch.to_string(), scale);
+        if acc + adv / 2.0 >= rel {
+            return (trim_chars + i, true);
+        }
+        acc += adv;
+    }
+    (query.chars().count(), true)
+}
+
 fn address_bar_cursor_index(text: &str, click_x: f32, scale: f32) -> usize {
     // Matches draw_address_bar: text starts at ADDR_BAR_LEFT + pad + icon_w.
     let pad = 6.0;
@@ -9363,86 +11520,111 @@ fn mini_glyph(ch: char) -> Vec<(f32, f32, f32, f32)> {
 
 #[derive(Clone, Copy, Debug)]
 enum MenuItem<'a> {
-    Item(&'a str, Option<&'a str>, bool, bool),
+    /// A leaf menu item. Fields are:
+    /// - label shown (and used for command dispatch)
+    /// - optional keyboard shortcut string
+    /// - separator after this item
+    /// - checked/toggled item
+    /// - optional display override for the label (used for dynamic items where
+    ///   the internal label is the URL/command and the shown text differs)
+    Item(&'a str, Option<&'a str>, bool, bool, Option<&'a str>),
     Submenu(&'a str, &'a [MenuItem<'a>]),
+}
+
+const fn mi(
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    separator: bool,
+    checked: bool,
+) -> MenuItem<'static> {
+    MenuItem::Item(label, shortcut, separator, checked, None)
 }
 
 const MENU_BAR: &[MenuItem<'static>] = &[
     MenuItem::Submenu(
         "File",
         &[
-            MenuItem::Item("New Tab", Some("Ctrl+T"), false, false),
-            MenuItem::Item("New Window", Some("Ctrl+N"), false, false),
-            MenuItem::Item("Open Location...", Some("Ctrl+L"), false, false),
-            MenuItem::Item("Save Page As...", None, false, false),
-            MenuItem::Item("Close Window", Some("Ctrl+W"), true, false),
-            MenuItem::Item("Quit", Some("Ctrl+Q"), false, false),
+            mi("New Tab", Some("Ctrl+T"), false, false),
+            mi("New Window", Some("Ctrl+N"), false, false),
+            mi("Open Location...", Some("Ctrl+L"), false, false),
+            mi("Save Page As...", None, false, false),
+            mi("Close Window", Some("Ctrl+W"), true, false),
+            mi("Quit", Some("Ctrl+Q"), false, false),
         ],
     ),
     MenuItem::Submenu(
         "Edit",
         &[
-            MenuItem::Item("Undo", Some("Ctrl+Z"), false, false),
-            MenuItem::Item("Cut", Some("Ctrl+X"), false, false),
-            MenuItem::Item("Copy", Some("Ctrl+C"), false, false),
-            MenuItem::Item("Paste", Some("Ctrl+V"), false, false),
-            MenuItem::Item("Select All", Some("Ctrl+A"), false, false),
-            MenuItem::Item("Copy Page Address", None, true, false),
+            mi("Undo", Some("Ctrl+Z"), false, false),
+            mi("Cut", Some("Ctrl+X"), false, false),
+            mi("Copy", Some("Ctrl+C"), false, false),
+            mi("Paste", Some("Ctrl+V"), false, false),
+            mi("Select All", Some("Ctrl+A"), false, false),
+            mi("Copy Page Address", None, true, false),
+            mi("Find", Some("Ctrl+F"), true, false),
+            mi("Find Next", Some("F3"), false, false),
+            mi("Find Previous", Some("Shift+F3"), false, false),
         ],
     ),
     MenuItem::Submenu(
         "View",
         &[
-            MenuItem::Item("Reload", Some("Ctrl+R"), false, false),
-            MenuItem::Item("Stop", Some("Esc"), false, false),
-            MenuItem::Item("Home", Some("Alt+Home"), true, false),
-            MenuItem::Item("Bookmarks Bar", Some("Ctrl+Shift+B"), true, true),
-            MenuItem::Item("Light", None, false, false),
-            MenuItem::Item("Dark", None, false, false),
-            MenuItem::Item("System", None, true, false),
-            MenuItem::Item("Toggle Theme", None, true, false),
-            MenuItem::Item("Zoom In", Some("Ctrl++"), false, false),
-            MenuItem::Item("Zoom Out", Some("Ctrl+-"), false, false),
-            MenuItem::Item("Reset Zoom", Some("Ctrl+0"), true, false),
-            MenuItem::Item("Full Screen", Some("F11"), true, false),
+            mi("Reload", Some("Ctrl+R"), false, false),
+            mi("Hard Reload", Some("Ctrl+Shift+R"), false, false),
+            mi("Stop", Some("Esc"), true, false),
+            mi("Home", Some("Alt+Home"), true, false),
+            mi("Bookmarks Bar", Some("Ctrl+Shift+B"), false, true),
+            mi("Status Bar", None, true, false),
+            mi("Light", None, false, false),
+            mi("Dark", None, false, false),
+            mi("System", None, false, false),
+            mi("Toggle Theme", None, true, false),
+            mi("Zoom In", Some("Ctrl++"), false, false),
+            mi("Zoom Out", Some("Ctrl+-"), false, false),
+            mi("Reset Zoom", Some("Ctrl+0"), true, false),
+            mi("Full Screen", Some("F11"), false, false),
+            mi("View Page Source", Some("Ctrl+U"), false, false),
         ],
     ),
     MenuItem::Submenu(
         "History",
         &[
-            MenuItem::Item("Back", Some("Alt+Left"), false, false),
-            MenuItem::Item("Forward", Some("Alt+Right"), false, false),
-            MenuItem::Item("Reopen Closed Tab", Some("Ctrl+Shift+T"), true, false),
-            MenuItem::Item("Show All History", Some("Ctrl+H"), false, false),
-            MenuItem::Item("Clear History", None, true, false),
+            mi("Back", Some("Alt+Left"), false, false),
+            mi("Forward", Some("Alt+Right"), false, false),
+            mi("Reopen Closed Tab", Some("Ctrl+Shift+T"), true, false),
+            mi("Show All History", Some("Ctrl+H"), false, false),
+            mi("Clear History", None, true, false),
         ],
     ),
     MenuItem::Submenu(
         "Bookmarks",
         &[
-            MenuItem::Item("Add Bookmark", Some("Ctrl+D"), false, false),
-            MenuItem::Item("Use Current Page as Homepage", None, false, false),
-            MenuItem::Item("Show Bookmarks", Some("Ctrl+Shift+O"), false, false),
-            MenuItem::Item("Import Bookmarks", None, false, false),
-            MenuItem::Item("Export Bookmarks", None, true, false),
-            MenuItem::Item("Clear Bookmarks", None, true, false),
+            mi("Add Bookmark", Some("Ctrl+D"), false, false),
+            mi("Use Current Page as Homepage", None, false, false),
+            mi("Show Bookmarks", Some("Ctrl+Shift+O"), false, false),
+            mi("Import Bookmarks", None, false, false),
+            mi("Export Bookmarks", None, true, false),
+            mi("Clear Bookmarks", None, true, false),
         ],
     ),
     MenuItem::Submenu(
         "Tools",
         &[
-            MenuItem::Item("Settings", Some("Ctrl+,"), false, false),
-            MenuItem::Item("Downloads", Some("Ctrl+J"), false, false),
-            MenuItem::Item("Developer Tools", Some("F12"), true, false),
-            MenuItem::Item("Console", Some("Ctrl+I"), false, false),
-            MenuItem::Item("Reset Settings", None, true, false),
+            mi("Settings", Some("Ctrl+,"), false, false),
+            mi("Downloads", Some("Ctrl+J"), false, false),
+            mi("Open Downloads Folder", None, true, false),
+            mi("Clear Browsing Data...", None, true, false),
+            mi("Toolbar Hints", None, true, false),
+            mi("Developer Tools", Some("F12"), false, false),
+            mi("Console", Some("Ctrl+I"), true, false),
+            mi("Reset Settings", None, false, false),
         ],
     ),
     MenuItem::Submenu(
         "Help",
         &[
-            MenuItem::Item("Keyboard Shortcuts", None, false, false),
-            MenuItem::Item("About", None, true, false),
+            mi("Keyboard Shortcuts", None, false, false),
+            mi("About", None, true, false),
         ],
     ),
 ];
@@ -9622,6 +11804,7 @@ fn main() {
         settings: settings.clone(),
         bookmarks: bookmarks.clone(),
         history: history.clone(),
+        closed_tabs: Vec::new(),
     };
 
     // Use a command-line URL if provided; otherwise obey the configured startup
@@ -9829,5 +12012,68 @@ mod ui_tests {
         app.find_cursor_pos += 1;
         assert_eq!(app.find_query, "aXbc");
         assert_eq!(app.find_cursor_pos, 2);
+    }
+
+    #[test]
+    fn bookmark_menu_recent_lists_last_saved() {
+        let settings = incognidium_chrome::Settings::default();
+        let mut app = App::new(
+            "about:blank".to_string(),
+            "<html></html>".to_string(),
+            settings,
+            Arc::new(Mutex::new(None)),
+        );
+        app.bookmarks.push(incognidium_chrome::Bookmark {
+            title: "Example".to_string(),
+            url: "http://example.com".to_string(),
+            created_at: 0,
+            folder: None,
+        });
+        app.refresh_bookmark_menu_items();
+        assert_eq!(app.bookmark_menu_items.len(), 1);
+        let dropdown = app.bookmark_dropdown_items();
+        let found = dropdown.iter().any(|item| {
+            if let MenuItem::Item(label, _, _, _, Some(title)) = item {
+                *label == "http://example.com" && *title == "Example"
+            } else {
+                false
+            }
+        });
+        assert!(found);
+    }
+
+    #[test]
+    fn tools_menu_recent_downloads_lists_last_item() {
+        let settings = incognidium_chrome::Settings::default();
+        let mut app = App::new(
+            "about:blank".to_string(),
+            "<html></html>".to_string(),
+            settings,
+            Arc::new(Mutex::new(None)),
+        );
+        // Simulate a completed download by injecting directly into the manager.
+        // The manager exposes items_mut only in test builds.
+        app.downloads.items_mut().push(chrome_ui::Download {
+            id: 1,
+            url: "http://example.com/file.txt".to_string(),
+            filename: "file.txt".to_string(),
+            path: std::path::PathBuf::from("/tmp/file.txt"),
+            status: chrome_ui::DownloadStatus::Done,
+            bytes_received: 0,
+            total_bytes: None,
+            start_time: std::time::Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        app.refresh_download_menu_items();
+        assert_eq!(app.download_menu_items.len(), 1);
+        let dropdown = app.tools_dropdown_items();
+        let found = dropdown.iter().any(|item| {
+            if let MenuItem::Item(label, _, _, _, Some(title)) = item {
+                *label == "about:downloads?show=0" && *title == "file.txt"
+            } else {
+                false
+            }
+        });
+        assert!(found);
     }
 }

@@ -76,7 +76,16 @@ steps:
       cargo = os.path.expanduser("~/.cargo/bin/cargo")
 
       result = subprocess.run(
-          [cargo, "test", "-p", "incognidium-net", "-p", "incognidium-chrome"],
+          [
+              cargo,
+              "test",
+              "-p",
+              "incognidium-net",
+              "-p",
+              "incognidium-chrome",
+              "-p",
+              "incognidium-shell",
+          ],
           cwd=repo,
           capture_output=True,
           text=True,

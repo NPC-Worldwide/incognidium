@@ -55,6 +55,8 @@ pub struct Settings {
     pub startup_behavior: StartupBehavior,
     #[serde(default = "default_zoom_default")]
     pub default_zoom: f32,
+    #[serde(default)]
+    pub show_status_bar: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +74,7 @@ impl Default for Settings {
             is_fullscreen: None,
             show_toolbar_hints: true,
             show_bookmarks_bar: false,
+            show_status_bar: true,
             downloads_dir: None,
             startup_behavior: StartupBehavior::default(),
             default_zoom: default_zoom_default(),
@@ -112,6 +115,8 @@ pub struct UserData {
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_tabs: Vec<String>,
 }
 
 fn config_dir() -> PathBuf {

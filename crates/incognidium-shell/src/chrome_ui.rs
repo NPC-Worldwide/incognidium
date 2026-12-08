@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use incognidium_chrome::Theme;
+use incognidium_chrome::{Bookmark, HistoryEntry, Theme};
 use incognidium_layout::FlatBox;
 use incognidium_net::fetch_bytes_with_referer;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -30,9 +30,8 @@ pub const BTN_FORWARD_X: f32 = 40.0;
 pub const BTN_RELOAD_X: f32 = 74.0;
 pub const BTN_HOME_X: f32 = 108.0;
 pub const BTN_DOWNLOADS_X: f32 = 142.0;
-pub const BTN_STOP_X: f32 = 176.0;
-pub const BTN_FIND_X: f32 = 210.0;
-pub const BTN_SETTINGS_X: f32 = 244.0;
+pub const BTN_FIND_X: f32 = 176.0;
+pub const BTN_SETTINGS_X: f32 = 210.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarButton {
@@ -41,7 +40,6 @@ pub enum ToolbarButton {
     Reload,
     Home,
     Downloads,
-    Stop,
     Find,
     Settings,
 }
@@ -54,7 +52,6 @@ impl ToolbarButton {
             ToolbarButton::Reload,
             ToolbarButton::Home,
             ToolbarButton::Downloads,
-            ToolbarButton::Stop,
             ToolbarButton::Find,
             ToolbarButton::Settings,
         ]
@@ -87,7 +84,6 @@ impl ToolbarButton {
             ToolbarButton::Reload => BTN_RELOAD_X,
             ToolbarButton::Home => BTN_HOME_X,
             ToolbarButton::Downloads => BTN_DOWNLOADS_X,
-            ToolbarButton::Stop => BTN_STOP_X,
             ToolbarButton::Find => BTN_FIND_X,
             ToolbarButton::Settings => BTN_SETTINGS_X,
         }
@@ -97,10 +93,9 @@ impl ToolbarButton {
         match self {
             ToolbarButton::Back => "Go back (Alt+Left)",
             ToolbarButton::Forward => "Go forward (Alt+Right)",
-            ToolbarButton::Reload => "Reload (Ctrl+R)",
+            ToolbarButton::Reload => "Reload / Stop (Ctrl+R / Esc)",
             ToolbarButton::Home => "Go home (Alt+Home)",
             ToolbarButton::Downloads => "Show downloads (Ctrl+J)",
-            ToolbarButton::Stop => "Stop loading (Esc)",
             ToolbarButton::Find => "Find in page (Ctrl+F)",
             ToolbarButton::Settings => "Open settings",
         }
@@ -126,7 +121,6 @@ pub fn draw_toolbar_button(
     press_elapsed: Duration,
     scale: f32,
     is_loading: bool,
-    frame_angle: f32,
     active_downloads: usize,
     theme: &Theme,
 ) {
@@ -191,7 +185,7 @@ pub fn draw_toolbar_button(
         ToolbarButton::Forward => draw_chevron(pixmap, cx - s * 0.5, cy, s, 0.0, fg),
         ToolbarButton::Reload => {
             if is_loading {
-                draw_loading_spinner(pixmap, cx, cy, s * 1.3, frame_angle, fg.0, fg.1, fg.2);
+                draw_x_icon(pixmap, cx, cy, s * 1.15, fg);
             } else {
                 draw_reload_icon(pixmap, cx, cy, s * 0.95, fg);
             }
@@ -213,14 +207,6 @@ pub fn draw_toolbar_button(
                     theme,
                 );
             }
-        }
-        ToolbarButton::Stop => {
-            let icon_color = if is_loading {
-                fg
-            } else {
-                theme.button_disabled
-            };
-            draw_x_icon(pixmap, cx, cy, s * 1.15, icon_color);
         }
         ToolbarButton::Find => draw_find_icon(pixmap, cx, cy, s * 1.15, fg),
         ToolbarButton::Settings => draw_gear_icon(pixmap, cx, cy, s * 1.15, fg),
@@ -290,49 +276,6 @@ fn draw_reload_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: (u8, u
 
     stroke_path(pixmap, &pb, color, 2.25);
     stroke_path(pixmap, &head, color, 2.25);
-}
-
-fn draw_loading_spinner(
-    pixmap: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    angle_deg: f32,
-    red: u8,
-    green: u8,
-    blue: u8,
-) {
-    let mut pb = PathBuilder::new();
-    let start = angle_deg.to_radians();
-    let sweep = 1.8;
-    let steps = 24;
-    for i in 0..=steps {
-        let a = start + sweep * (i as f32 / steps as f32);
-        let px = cx + r * a.cos();
-        let py = cy + r * a.sin();
-        if i == 0 {
-            pb.move_to(px, py);
-        } else {
-            pb.line_to(px, py);
-        }
-    }
-    let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(red, green, blue, 255));
-    if let Some(path) = pb.finish() {
-        pixmap.stroke_path(
-            &path,
-            &paint,
-            &tiny_skia::Stroke {
-                width: 2.5,
-                line_cap: tiny_skia::LineCap::Round,
-                line_join: tiny_skia::LineJoin::Round,
-                dash: None,
-                miter_limit: 4.0,
-            },
-            Transform::identity(),
-            None,
-        );
-    }
 }
 
 fn draw_home_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: (u8, u8, u8)) {
@@ -908,7 +851,7 @@ impl DownloadManager {
     }
 
     #[cfg(test)]
-    fn items_mut(&mut self) -> &mut Vec<Download> {
+    pub fn items_mut(&mut self) -> &mut Vec<Download> {
         &mut self.items
     }
 
@@ -1375,8 +1318,8 @@ li.download:last-child {{ border-bottom: none; }}
 <div class="clear-actions">
 {}
 <a class="clear-btn" href="about:downloads?open_dir=1">Open folder</a>
-<a class="clear-btn" href="about:downloads?clear=1">Clear completed</a>
-<a class="clear-btn" href="about:downloads?clear=all">Clear all</a>
+<a class="clear-btn" href="about:downloads?clear=1" onclick="return confirm('Are you sure you want to clear completed downloads?')">Clear completed</a>
+<a class="clear-btn" href="about:downloads?clear=all" onclick="return confirm('Are you sure you want to clear all downloads?')">Clear all</a>
 </div>
 <input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" />
 <div class="download-filters"><a class="filter-btn active" href='#' data-filter="all">All</a><a class="filter-btn" href='#' data-filter="active">Active</a><a class="filter-btn" href='#' data-filter="completed">Completed</a><a class="filter-btn" href='#' data-filter="failed">Failed</a></div>
@@ -1426,6 +1369,130 @@ li.download:last-child {{ border-bottom: none; }}
 </body>
 </html>"#,
         theme_css, count, clearable_count_html, retry_failed_html, rows,
+    )
+}
+
+/// Build the "Clear browsing data" page where users can selectively remove
+/// history, downloads, bookmarks, and recently closed tabs.
+#[rustfmt::skip]
+pub fn build_clear_data_page(
+    history: &[HistoryEntry],
+    downloads: &[Download],
+    bookmarks: &[Bookmark],
+    closed_tabs: &[String],
+    theme: &Theme,
+    banner: Option<&str>,
+) -> String {
+    let theme_css = theme.css_variables();
+    let history_count = history.len();
+    let download_count = downloads.len();
+    let bookmark_count = bookmarks.len();
+    let closed_count = closed_tabs.len();
+    let banner_html = banner
+        .map(|b| {
+            format!(
+                r#"<p class="banner">{}</p>"#,
+                html_escape(b)
+            )
+        })
+        .unwrap_or_default();
+    let range_options = [
+        ("1", "Last hour"),
+        ("24", "Last 24 hours"),
+        ("168", "Last 7 days"),
+        ("720", "Last 4 weeks"),
+        ("all", "All time"),
+    ];
+    let range_select: String = range_options
+        .iter()
+        .map(|(value, label)| {
+            let selected = if *value == "all" { " selected" } else { "" };
+            format!(
+                r#"<option value="{}"{}>{}</option>"#,
+                html_escape(value),
+                selected,
+                html_escape(label)
+            )
+        })
+        .collect();
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head><title>Clear Browsing Data - Incognidium</title>
+<style>
+{theme_css}
+body {{ font-family: system-ui, sans-serif; font-size: 16px; color: var(--fg); background: var(--bg); }}
+.container {{ max-width: 560px; margin: 40px auto; padding: 24px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; }}
+h1 {{ font-size: 28px; margin-bottom: 8px; color: var(--fg); }}
+.intro {{ color: var(--muted); margin-bottom: 24px; }}
+.banner {{ border: 1px solid var(--accent); background: rgba(127, 127, 127, 0.12); color: var(--fg); padding: 10px 14px; border-radius: 6px; margin-bottom: 20px; }}
+.form-row {{ display: flex; align-items: flex-start; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }}
+.form-row:last-of-type {{ border-bottom: none; }}
+.form-row input[type="checkbox"] {{ margin-top: 3px; }}
+.form-row label {{ flex: 1; }}
+.row-title {{ display: block; font-weight: 500; color: var(--fg); }}
+.row-meta {{ display: block; font-size: 13px; color: var(--muted); margin-top: 2px; }}
+.range-select {{ margin-top: 8px; padding: 6px 10px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.actions {{ display: flex; gap: 12px; margin-top: 28px; }}
+.btn {{ display: inline-block; padding: 8px 16px; font-size: 14px; border-radius: 4px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); cursor: pointer; }}
+.btn:hover {{ background: var(--border); }}
+.btn-primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
+.btn-primary:hover {{ filter: brightness(1.1); background: var(--accent); }}
+.warning {{ color: var(--muted); font-size: 13px; margin-top: 16px; }}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>Clear browsing data</h1>
+<p class="intro">Choose what data to remove from this browser.</p>
+{banner_html}
+<form method="GET" action="about:clear-data">
+<input type="hidden" name="go" value="1">
+<div class="form-row">
+  <input type="checkbox" id="history" name="history" value="1">
+  <label for="history">
+    <span class="row-title">Browsing history ({history_count} items)</span>
+    <span class="row-meta">Sites you have visited while using this browser.</span>
+    <select class="range-select" name="range">{range_select}</select>
+  </label>
+</div>
+<div class="form-row">
+  <input type="checkbox" id="downloads" name="downloads" value="1">
+  <label for="downloads">
+    <span class="row-title">Download history ({download_count} items)</span>
+    <span class="row-meta">Files you have downloaded through this browser.</span>
+  </label>
+</div>
+<div class="form-row">
+  <input type="checkbox" id="bookmarks" name="bookmarks" value="1">
+  <label for="bookmarks">
+    <span class="row-title">Bookmarks ({bookmark_count} items)</span>
+    <span class="row-meta">Pages you have saved to the bookmark bar and manager.</span>
+  </label>
+</div>
+<div class="form-row">
+  <input type="checkbox" id="closed" name="closed" value="1">
+  <label for="closed">
+    <span class="row-title">Recently closed tabs ({closed_count} items)</span>
+    <span class="row-meta">Tabs you have closed during this session.</span>
+  </label>
+</div>
+<div class="actions">
+  <button class="btn btn-primary" type="submit">Clear data</button>
+  <a class="btn" href="about:settings">Cancel</a>
+</div>
+<p class="warning">Deleted data cannot be recovered.</p>
+</form>
+</div>
+</body>
+</html>"#,
+        theme_css = theme_css,
+        banner_html = banner_html,
+        history_count = history_count,
+        download_count = download_count,
+        bookmark_count = bookmark_count,
+        closed_count = closed_count,
+        range_select = range_select,
     )
 }
 
@@ -1550,7 +1617,7 @@ fn download_actions(idx: usize, d: &Download) -> String {
         DownloadStatus::Done => {}
     }
     actions.push(format!(
-        r#"<a class="btn" href="about:downloads?remove={}">Remove</a>"#,
+        r#"<a class="btn" href="about:downloads?remove={}" onclick="return confirm('Are you sure you want to remove this download from the list?')">Remove</a>"#,
         idx
     ));
     if matches!(d.status, DownloadStatus::Done) {

@@ -160,6 +160,7 @@ pub fn build_local_page(
             &user_data.settings,
             &user_data.bookmarks,
             &user_data.history,
+            &user_data.closed_tabs,
             &theme,
         ));
     }
@@ -275,6 +276,7 @@ pub fn build_home_page(
     settings: &Settings,
     bookmarks: &[Bookmark],
     history: &[HistoryEntry],
+    closed_tabs: &[String],
     theme: &Theme,
 ) -> String {
     let search_url = html_escape(&settings.search_engine_url);
@@ -421,6 +423,14 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 .quick-action {{ display: inline-flex; align-items: center; padding: 10px 16px; background: var(--container); border: 1px solid var(--border); border-radius: 8px; color: var(--fg); text-decoration: none; font-size: 14px; font-weight: 500; }}
 .quick-action:hover {{ background: var(--border); text-decoration: none; }}
 .quick-action svg {{ width: 16px; height: 16px; margin-right: 8px; vertical-align: middle; fill: currentColor; }}
+.closed-section {{ text-align: left; max-width: 560px; margin: 24px auto 0; }}
+.closed-section h2 {{ font-size: 16px; font-weight: 600; margin: 0 0 8px; }}
+.closed-list {{ list-style: none; padding: 0; margin: 0; }}
+.closed-list li {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0; padding: 6px 8px; border-radius: 6px; }}
+.closed-list li:hover {{ background: var(--container); }}
+.closed-list a {{ color: var(--link); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }}
+.closed-list a:hover {{ text-decoration: underline; }}
+.closed-list .reopen {{ flex-shrink: 0; font-size: 13px; padding: 2px 8px; border-radius: 4px; background: var(--container); border: 1px solid var(--border); color: var(--fg); }}
 </style>
 </head>
 <body>
@@ -447,6 +457,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 <ul>{4}</ul>
 </div>
 </div>
+{8}
 </div>
 <script>
 (function(){{
@@ -484,6 +495,32 @@ a.history-link:hover .title {{ text-decoration: underline; }}
         top_sites_html,
         search_engine_escaped,
         quick_actions_html,
+        if closed_tabs.is_empty() {
+            String::new()
+        } else {
+            let items: String = closed_tabs
+                .iter()
+                .rev()
+                .take(5)
+                .map(|url| {
+                    let display = if url.len() > 60 {
+                        &url[..60]
+                    } else {
+                        url.as_str()
+                    };
+                    format!(
+                        r#"<li><a href="{}">{}</a><a class="reopen" href="{}">Reopen</a></li>"#,
+                        html_escape(url),
+                        html_escape(display),
+                        html_escape(url)
+                    )
+                })
+                .collect();
+            format!(
+                r#"<div class="closed-section"><h2>Recently closed</h2><ul class="closed-list">{}</ul></div>"#,
+                items
+            )
+        },
     )
 }
 
@@ -535,6 +572,7 @@ pub fn build_settings_page(settings: &Settings, theme: &Theme, banner: Option<&s
         .unwrap_or_default();
     let hints_opt = option_yes_no(settings.show_toolbar_hints, "show_toolbar_hints");
     let bookmarks_bar_opt = option_yes_no(settings.show_bookmarks_bar, "show_bookmarks_bar");
+    let status_bar_opt = option_yes_no(settings.show_status_bar, "show_status_bar");
     let default_zoom = settings.default_zoom;
     let default_zoom_opt = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         .iter()
@@ -574,6 +612,9 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 .reset-settings:hover {{ color: var(--fg); border-color: var(--fg); }}
 .settings-shortcuts-link {{ margin-left: 12px; font-size: 14px; color: var(--link); text-decoration: none; }}
 .settings-shortcuts-link:hover {{ text-decoration: underline; }}
+.secondary-button {{ display: inline-block; padding: 8px 16px; font-size: 14px; color: var(--fg); background: var(--container); border: 1px solid var(--border); border-radius: 4px; text-decoration: none; margin-right: 8px; }}
+.secondary-button:hover {{ background: var(--border); }}
+.import-export {{ margin-top: 24px; }}
 .theme-preview {{ margin: 20px 0; }}
 .theme-preview h3 {{ font-size: 14px; margin: 0 0 10px; color: var(--fg); }}
 .preview-card {{ border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--container); }}
@@ -647,6 +688,13 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <p class="note">Display the bookmarks bar below the toolbar for quick access.</p>
 </div>
 <div class="form-row">
+<label for="show_status_bar">Show status bar</label>
+<select id="show_status_bar" name="show_status_bar">
+{status_bar_opt}
+</select>
+<p class="note">Display the status bar at the bottom of the window.</p>
+</div>
+<div class="form-row">
 <label for="default_zoom">Default zoom</label>
 <select id="default_zoom" name="default_zoom">
 {default_zoom_opt}
@@ -684,6 +732,12 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
     <button type="submit">Save settings</button>
     <button type="button" class="reset-settings" id="reset-settings">Reset to defaults</button>
     <a class="settings-shortcuts-link" href="about:shortcuts">Keyboard shortcuts</a>
+    <div class="form-row import-export">
+      <label>Backup and restore</label>
+      <a class="secondary-button" href="about:settings?export=1">Export settings</a>
+      <a class="secondary-button" href="about:settings?import=1">Import settings</a>
+      <p class="note">Export copies the current settings JSON to the clipboard; Import reads settings JSON from the clipboard and applies it.</p>
+    </div>
 </form>
 </div>
 <script>
@@ -740,6 +794,7 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
         saved_banner = saved_banner,
         hints_opt = hints_opt,
         bookmarks_bar_opt = bookmarks_bar_opt,
+        status_bar_opt = status_bar_opt,
         downloads = downloads,
         accent_color = accent_color_escaped,
         new_tab_opt = new_tab_opt,
@@ -1145,6 +1200,7 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>Back</td><td class="shortcut">Alt+Left</td></tr>
 <tr><td>Forward</td><td class="shortcut">Alt+Right</td></tr>
 <tr><td>Reload</td><td class="shortcut">Ctrl+R</td></tr>
+<tr><td>Hard Reload</td><td class="shortcut">Ctrl+Shift+R</td></tr>
 <tr><td>Stop</td><td class="shortcut">Esc</td></tr>
 <tr><td>Home</td><td class="shortcut">Alt+Home</td></tr>
 <tr><td>Toggle Bookmarks Bar</td><td class="shortcut">Ctrl+Shift+B</td></tr>
@@ -1155,7 +1211,10 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>Full Screen</td><td class="shortcut">F11</td></tr>
 <tr class="group-header"><td colspan="2">Edit</td></tr>
 <tr><td>Find</td><td class="shortcut">Ctrl+F</td></tr>
-<tr><td>Find Previous Match</td><td class="shortcut">Shift+Enter</td></tr>
+<tr><td>Quick Find</td><td class="shortcut">/</td></tr>
+<tr><td>Find Next Match</td><td class="shortcut">F3</td></tr>
+<tr><td>Find Previous Match</td><td class="shortcut">Shift+F3</td></tr>
+<tr><td>Find Previous Match (from find bar)</td><td class="shortcut">Shift+Enter</td></tr>
 <tr><td>Case-Sensitive Find</td><td class="shortcut">Alt+C</td></tr>
 <tr><td>Paste and Go</td><td class="shortcut">Ctrl+Shift+V</td></tr>
 <tr><td>Cut</td><td class="shortcut">Ctrl+X</td></tr>
