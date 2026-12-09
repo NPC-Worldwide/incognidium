@@ -1,0 +1,68 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: load_file
+description: |
+  Load and return the contents of a file. Works for text files including
+  Rust source (.rs), TOML, HTML, CSS, JavaScript, JSON, Markdown, and others.
+  Jupyter notebooks (.ipynb) are unpacked into cells.
+inputs:
+- file_path
+steps:
+- name: load_file
+  engine: python
+  code: |
+      import json
+      import os
+
+      file_path = os.path.expanduser({{ file_path | tojson }})
+
+      if not os.path.exists(file_path):
+          output = f"Error: File not found at {file_path}"
+      elif os.path.isdir(file_path):
+          output = f"Error: {file_path} is a directory"
+      else:
+          try:
+              if file_path.endswith('.ipynb'):
+                  with open(file_path, 'r', encoding='utf-8') as f:
+                      notebook = json.load(f)
+
+                  cells = notebook.get('cells', [])
+                  lines = [f"Notebook: {file_path}", f"Cells: {len(cells)}", "=" * 40]
+
+                  for i, cell in enumerate(cells):
+                      cell_type = cell.get('cell_type', 'unknown')
+                      source_lines = cell.get('source', [])
+                      if isinstance(source_lines, list):
+                          source = "".join(source_lines)
+                      else:
+                          source = str(source_lines)
+
+                      lines.append(f"\n--- Cell {i} ({cell_type}) ---")
+                      if source.strip():
+                          lines.append(source.rstrip())
+                      else:
+                          lines.append("(empty)")
+
+                  output = "\n".join(lines)
+              else:
+                  with open(file_path, 'r', encoding='utf-8') as f:
+                      content = f.read()
+                  # Guard the context budget for very large files by truncating
+                  # and noting the omission.
+                  max_chars = 150_000
+                  if len(content) > max_chars:
+                      content = content[:max_chars] + (
+                          f"\n\n[File truncated: {len(content)} total characters; "
+                          f"showing first {max_chars}]"
+                      )
+                  output = f"File: {file_path}\n\n{content}"
+          except UnicodeDecodeError as e:
+              output = f"Error: file does not appear to be text: {file_path} ({e})"
+          except Exception as e:
+              output = f"Error reading file {file_path}: {str(e)}"
+
+      try:
+          context['output'] = output
+      except NameError:
+          pass

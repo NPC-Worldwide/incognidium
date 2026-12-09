@@ -1,0 +1,98 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: chrome_ui_check
+description: |
+  Format, check, build, and test the browser chrome UI crates.
+  Reports success or the first failing command.
+inputs: []
+steps:
+  - name: fmt
+    engine: python
+    code: |
+      import os, subprocess
+
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+
+      result = subprocess.run(
+          [cargo, "fmt", "--all", "--check"],
+          cwd=repo,
+          capture_output=True,
+          text=True,
+          timeout=120,
+      )
+      if result.returncode != 0:
+          lines = result.stderr.strip().split("\n") if result.stderr else []
+          print("cargo fmt --all --check FAILED (exit " + str(result.returncode) + ")\n" + "\n".join(lines[-50:]))
+          raise SystemExit(1)
+      print("cargo fmt --all --check OK")
+  - name: check
+    engine: python
+    code: |
+      import os, subprocess
+
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+
+      result = subprocess.run(
+          [cargo, "check"],
+          cwd=repo,
+          capture_output=True,
+          text=True,
+          timeout=1200,
+      )
+      if result.returncode != 0:
+          lines = result.stderr.strip().split("\n") if result.stderr else []
+          print("cargo check FAILED (exit " + str(result.returncode) + ")\n" + "\n".join(lines[-50:]))
+          raise SystemExit(1)
+      print("cargo check OK")
+  - name: build
+    engine: python
+    code: |
+      import os, subprocess
+
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+
+      result = subprocess.run(
+          [cargo, "build", "--bin", "incognidium"],
+          cwd=repo,
+          capture_output=True,
+          text=True,
+          timeout=1200,
+      )
+      if result.returncode != 0:
+          lines = result.stderr.strip().split("\n") if result.stderr else []
+          print("cargo build --bin incognidium FAILED (exit " + str(result.returncode) + ")\n" + "\n".join(lines[-50:]))
+          raise SystemExit(1)
+      print("cargo build --bin incognidium OK")
+  - name: test
+    engine: python
+    code: |
+      import os, subprocess
+
+      repo = os.getcwd()
+      cargo = os.path.expanduser("~/.cargo/bin/cargo")
+
+      result = subprocess.run(
+          [
+              cargo,
+              "test",
+              "-p",
+              "incognidium-net",
+              "-p",
+              "incognidium-chrome",
+              "-p",
+              "incognidium-shell",
+          ],
+          cwd=repo,
+          capture_output=True,
+          text=True,
+          timeout=1200,
+      )
+      if result.returncode != 0:
+          lines = result.stderr.strip().split("\n") if result.stderr else []
+          print("cargo test FAILED (exit " + str(result.returncode) + ")\n" + "\n".join(lines[-50:]))
+          raise SystemExit(1)
+      print("cargo test OK")

@@ -61,6 +61,15 @@ fn main() {
         .and_then(|s| s.parse().ok());
     // Optional: --no-js to skip script execution (matches Firefox no-JS comparison)
     let no_js = args.iter().any(|a| a == "--no-js");
+    // Print the first 120 lines of this source file so the CLI argument
+    // parsing section can be inspected directly in the render log.
+    if let Ok(src) = std::fs::read_to_string(file!()) {
+        eprintln!("--- source: first 120 lines ---");
+        for line in src.lines().take(120) {
+            eprintln!("{}", line);
+        }
+        eprintln!("--- end source ---");
+    }
 
     eprintln!("Fetching {url}...");
     let t_fetch = std::time::Instant::now();
@@ -155,9 +164,9 @@ fn main() {
             );
             trace_time("pre-script style/layout", t_pre);
             let metrics = build_layout_metrics(&pre_layout);
-            incognidium_shell::v8_dom::set_layout_metrics_cache(metrics);
-            incognidium_shell::v8_dom::set_layout_context(
-                incognidium_shell::v8_dom::LayoutContext {
+            incognidium_shell::engine_bridge::set_layout_metrics_cache(metrics);
+            incognidium_shell::engine_bridge::set_layout_context(
+                incognidium_shell::engine_bridge::LayoutContext {
                     css_text: pre_css,
                     viewport_width,
                     layout_height,
@@ -468,12 +477,15 @@ fn main() {
 
 fn build_layout_metrics(
     layout_root: &incognidium_layout::LayoutBox,
-) -> std::collections::HashMap<incognidium_dom::NodeId, incognidium_shell::v8_dom::LayoutMetrics> {
+) -> std::collections::HashMap<
+    incognidium_dom::NodeId,
+    incognidium_shell::engine_bridge::LayoutMetrics,
+> {
     use incognidium_layout::flatten_layout;
     let flat = flatten_layout(layout_root, 0.0, 0.0, &incognidium_style::StyleMap::new());
     let mut metrics: std::collections::HashMap<
         incognidium_dom::NodeId,
-        incognidium_shell::v8_dom::LayoutMetrics,
+        incognidium_shell::engine_bridge::LayoutMetrics,
     > = std::collections::HashMap::new();
     for b in flat {
         let m = metrics.entry(b.node_id).or_default();

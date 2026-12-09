@@ -12836,12 +12836,12 @@ fn install_globals(
     }
     // Bootstrap an async-module-loader queue. Pages often ship bundles whose
     // entry scripts call `SML.di(...)` / `SML.dm(...)` before the real loader
-    // (ShredditModuleLoader) has been instantiated — or when the loader's own
-    // module fails to load. In a real browser the loader is present by then; to
-    // match that ordering guarantee we install a queueing stub: calls made too
-    // early are recorded and replayed against the real loader the moment
-    // `window.SML` is (re)assigned. This prevents `undefined.di` crashes that
-    // abort bundle evaluation and leave custom elements undefined.
+    // has been instantiated — or when the loader's own module fails to load. In
+    // a real browser the loader is present by then; to match that ordering
+    // guarantee we install a queueing stub: calls made too early are recorded
+    // and replayed against the real loader the moment `window.SML` is
+    // (re)assigned. This prevents `undefined.di` crashes that abort bundle
+    // evaluation and leave custom elements undefined.
     let sml_queue_js = v8_str(
         scope,
         r#"
@@ -12904,7 +12904,7 @@ fn install_globals(
                     }
                 });
             } catch (e) {}
-            // Some code reads window.ShredditModuleLoader directly.
+            // Some code reads window.SML directly.
             if (!('SML' in window)) { window.SML = stubValue; }
         })();
         "#,
@@ -15138,18 +15138,14 @@ fn install_globals(
         let _ = s.run(scope);
     }
 
-    // SPA-specific globals that are cheap to provide and prevent silent bails.
-    // window.process is used by some React/Webpack dev-guard checks, and
-    // SKIP_FEED_ELEMENT_LOAD_PERF_MARK_AUTO_RUN is used by some feed apps.
+    // Common SPA globals that are cheap to provide and prevent silent bails.
+    // window.process is used by some React/Webpack dev-guard checks.
     let spa_globals = v8_str(
         scope,
         r#"
         (function() {
             if (typeof window.process === 'undefined') {
                 window.process = { env: {} };
-            }
-            if (typeof window.SKIP_FEED_ELEMENT_LOAD_PERF_MARK_AUTO_RUN === 'undefined') {
-                window.SKIP_FEED_ELEMENT_LOAD_PERF_MARK_AUTO_RUN = false;
             }
         })();
         "#,

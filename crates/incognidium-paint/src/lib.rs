@@ -338,72 +338,62 @@ fn get_fonts() -> Option<&'static LoadedFonts> {
     FONTS.get_or_init(load_fonts).as_ref()
 }
 
-fn named_fonts() -> &'static HashMap<String, LoadedFonts> {
-    static NAMED: OnceLock<HashMap<String, LoadedFonts>> = OnceLock::new();
-    NAMED.get_or_init(load_named_fonts)
-}
+static NAMED_FONTS: OnceLock<std::sync::Mutex<HashMap<String, &'static LoadedFonts>>> =
+    OnceLock::new();
 
-/// Load named system font families (e.g. Helvetica, Arial) so that text is
-/// painted with the same face layout measured it with.
-fn load_named_fonts() -> HashMap<String, LoadedFonts> {
-    let mut map = HashMap::new();
-    for name in [
-        "Helvetica",
-        "Arial",
-        "Verdana",
-        "Geneva",
-        "Tahoma",
-        "Trebuchet MS",
-        "Times New Roman",
-        "Georgia",
-        "Courier New",
-        "Courier",
-        "Impact",
-        "Roboto",
-    ] {
-        let Some(paths) = incognidium_style::system_font_paths(name) else {
-            continue;
-        };
-        let regular_data = match std::fs::read(&paths.regular) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let regular =
-            match FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-        let load_variant = |path: &str| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|d| FontdueFont::from_bytes(d, fontdue::FontSettings::default()).ok())
-                .unwrap_or_else(|| {
-                    FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
-                        .expect("regular face already parsed")
-                })
-        };
-        let bold = load_variant(&paths.bold);
-        let italic = load_variant(&paths.italic);
-        let bold_italic = load_variant(&paths.bold_italic);
-        map.insert(
-            name.to_lowercase(),
-            LoadedFonts {
-                regular,
-                bold,
-                italic,
-                bold_italic,
-                serif_regular: None,
-                serif_bold: None,
-                serif_italic: None,
-                serif_bold_italic: None,
-                mono_regular: None,
-                mono_bold: None,
-                mono_italic: None,
-                mono_bold_italic: None,
-            },
-        );
+/// Load a single named system font family on first use. Named fonts are only
+/// needed when an element's `font-family` stack explicitly lists that name,
+/// so loading all of them eagerly on every paint is wasteful.
+fn get_named_font(name: &str) -> Option<&'static LoadedFonts> {
+    let normalized = name.to_lowercase();
+    let map = NAMED_FONTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        if let Ok(m) = map.lock() {
+            if let Some(fonts) = m.get(&normalized) {
+                return Some(fonts);
+            }
+        }
     }
-    map
+    let Some(paths) = incognidium_style::system_font_paths(name) else {
+        return None;
+    };
+    let regular_data = match std::fs::read(&paths.regular) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let regular =
+        match FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+    let load_variant = |path: &str| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| FontdueFont::from_bytes(d, fontdue::FontSettings::default()).ok())
+            .unwrap_or_else(|| {
+                FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
+                    .expect("regular face already parsed")
+            })
+    };
+    let fonts = Box::new(LoadedFonts {
+        regular,
+        bold: load_variant(&paths.bold),
+        italic: load_variant(&paths.italic),
+        bold_italic: load_variant(&paths.bold_italic),
+        serif_regular: None,
+        serif_bold: None,
+        serif_italic: None,
+        serif_bold_italic: None,
+        mono_regular: None,
+        mono_bold: None,
+        mono_italic: None,
+        mono_bold_italic: None,
+    });
+    let leaked: &'static LoadedFonts = Box::leak(fonts);
+    if let Ok(mut m) = map.lock() {
+        m.insert(normalized, leaked);
+    }
+    Some(leaked)
 }
 
 fn cjk_fonts() -> &'static (Option<FontdueFont>, Option<FontdueFont>) {
@@ -438,12 +428,10 @@ fn pick_font(
     italic: bool,
     family: FontFamily,
 ) -> &'static FontdueFont {
-    let named = named_fonts();
     if let Some(named_fonts) = style
         .system_font_families
         .iter()
-        .map(|name| name.to_lowercase())
-        .find_map(|name| named.get(&name))
+        .find_map(|name| get_named_font(name))
     {
         return match (bold, italic) {
             (true, true) => &named_fonts.bold_italic,
@@ -565,10 +553,10 @@ fn pick_font_for_char(
     // Walk the declared font-family stack and use the first named face that
     // actually contains this character. This matches browser fallback behavior
     // for stacks like `Roboto, sans-serif` where the first face may lack a
-    // symbol such as U+2261 but the generic system font covers it.
-    let named = named_fonts();
+    // symbol such as U+2261 but the generic system font covers it.  Each named
+    // family is loaded lazily the first time it appears in a stack.
     for name in style.system_font_families.iter() {
-        if let Some(named_fonts) = named.get(&name.to_lowercase()) {
+        if let Some(named_fonts) = get_named_font(name) {
             let font = match (bold, italic) {
                 (true, true) => &named_fonts.bold_italic,
                 (true, false) => &named_fonts.bold,

@@ -188,10 +188,15 @@ struct TryHandler {
     frame_depth: usize,
 }
 
-/// Captured console output for testing.
+/// Captured console output for testing and in-app console.
 #[derive(Debug, Default, Clone)]
 pub struct ConsoleOutput {
     pub lines: Vec<String>,
+}
+
+impl ConsoleOutput {
+    /// Optional callback invoked whenever a new line is logged.
+    pub fn on_log(&self, _line: &str) {}
 }
 
 /// The Murkiu JavaScript virtual machine.
@@ -1126,6 +1131,7 @@ fn native_console_log(vm: &mut Vm, args: Vec<JsValue>) -> JsValue {
         .collect::<Vec<_>>()
         .join(" ");
     vm.console_output.lines.push(line.clone());
+    eprintln!("[console.log] {line}");
     log::info!("[console.log] {line}");
     JsValue::Undefined
 }
@@ -1137,6 +1143,7 @@ fn native_console_warn(vm: &mut Vm, args: Vec<JsValue>) -> JsValue {
         .collect::<Vec<_>>()
         .join(" ");
     vm.console_output.lines.push(format!("[warn] {line}"));
+    eprintln!("[console.warn] {line}");
     log::warn!("[console.warn] {line}");
     JsValue::Undefined
 }
@@ -1148,6 +1155,7 @@ fn native_console_error(vm: &mut Vm, args: Vec<JsValue>) -> JsValue {
         .collect::<Vec<_>>()
         .join(" ");
     vm.console_output.lines.push(format!("[error] {line}"));
+    eprintln!("[console.error] {line}");
     log::error!("[console.error] {line}");
     JsValue::Undefined
 }

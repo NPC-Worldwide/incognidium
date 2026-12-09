@@ -397,7 +397,7 @@ fn find_regex_end(source: &str, idx: usize) -> Option<usize> {
     let mut escaped = false;
     let mut end = idx;
     for c in source[idx..].chars() {
-        end += 1;
+        end += c.len_utf8();
         if c == '\n' || c == '\r' {
             return None;
         }
@@ -417,7 +417,7 @@ fn find_regex_end(source: &str, idx: usize) -> Option<usize> {
             // optional flags
             for f in source[end..].chars() {
                 if f.is_ascii_alphabetic() {
-                    end += 1;
+                    end = end + f.len_utf8();
                 } else {
                     break;
                 }
