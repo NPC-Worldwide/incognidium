@@ -731,6 +731,10 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 .preset:focus {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 .settings-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .settings-search::placeholder {{ color: var(--muted); }}
+.search-wrap {{ display: flex; gap: 8px; align-items: center; margin: 12px 0 16px; }}
+.search-wrap .settings-search {{ flex: 1; margin: 0; }}
+.search-clear {{ flex: none; padding: 4px 10px; font-size: 16px; line-height: 1; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.search-clear:hover {{ background: var(--border); }}
 .no-results {{ display: none; color: var(--muted); font-size: 14px; padding: 12px 0; }}
 </style>
 </head>
@@ -738,7 +742,7 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
 <div class="container">
 <h1>Settings</h1>
 {saved_banner}
-<input class="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" />
+<div class="search-wrap"><input class="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" /><button type="button" class="search-clear" aria-label="Clear filter">&times;</button></div>
 <p class="no-results" id="settings-no-results">No settings match your search.</p>
 <form method="GET" action="about:settings/set">
 <div class="form-row">
@@ -835,7 +839,7 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
   var input = document.querySelector('.settings-search');
   if (!input) return;
   var rows = document.querySelectorAll('.form-row');
-  input.addEventListener('input', function() {{
+  function filterRows() {{
     var query = input.value.toLowerCase();
     var anyVisible = false;
     rows.forEach(function(row) {{
@@ -845,7 +849,10 @@ button {{ padding: 8px 16px; font-size: 14px; background: var(--accent); color: 
     }});
     var noResults = document.getElementById('settings-no-results');
     if (noResults) noResults.style.display = (query && !anyVisible) ? 'block' : 'none';
-  }});
+  }}
+  input.addEventListener('input', filterRows);
+  var clearBtn = document.querySelector('.search-clear');
+  if (clearBtn) clearBtn.addEventListener('click', function() {{ input.value = ''; filterRows(); input.focus(); }});
 }})();
 </script>
 <script>
@@ -1063,6 +1070,10 @@ body {{ font-size: 16px; color: var(--fg); background: var(--bg); }}
 h1 {{ font-size: 28px; color: var(--fg); display: inline-block; }}
 .bookmark-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .bookmark-search::placeholder {{ color: var(--muted); }}
+.search-wrap {{ display: flex; gap: 8px; align-items: center; margin: 12px 0 16px; }}
+.search-wrap .bookmark-search {{ flex: 1; margin: 0; }}
+.search-clear {{ flex: none; padding: 4px 10px; font-size: 16px; line-height: 1; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.search-clear:hover {{ background: var(--border); }}
 .bookmark-actions-secondary {{ display: flex; gap: 10px; margin: 0 0 16px; flex-wrap: wrap; }}
 .bookmark-actions-secondary .btn {{ display: inline-block; padding: 6px 12px; font-size: 13px; border-radius: 4px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); cursor: pointer; }}
 .bookmark-actions-secondary .btn:hover {{ background: var(--border); }}
@@ -1104,7 +1115,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 </div>
 {folder_filter}
 {saved_banner}
-<input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" />
+<div class="search-wrap"><input class="bookmark-search" type="search" placeholder="Filter bookmarks" aria-label="Filter bookmarks" autocomplete="off" /><button type="button" class="search-clear" aria-label="Clear filter">&times;</button></div>
 <div class="bookmark-actions-secondary">
   <a class="btn" href="about:bookmarks?new_folder=1">New folder</a>
   <a class="btn" href="about:bookmarks?export=1">Export bookmarks</a>
@@ -1136,6 +1147,8 @@ a.history-link:hover .title {{ text-decoration: underline; }}
     if (noResults) noResults.style.display = (query || folder) && !anyVisible ? 'block' : 'none';
   }}
   input.addEventListener('input', filter);
+  var clearBtn = document.querySelector('.search-clear');
+  if (clearBtn) clearBtn.addEventListener('click', function() {{ input.value = ''; filter(); input.focus(); }});
   if (select) select.addEventListener('change', filter);
   if (select && select.value) filter();
 }})();
@@ -1217,6 +1230,10 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 .empty {{ color: var(--muted); font-style: italic; }}
 .history-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .history-search::placeholder {{ color: var(--muted); }}
+.search-wrap {{ display: flex; gap: 8px; align-items: center; margin: 12px 0 16px; }}
+.search-wrap .history-search {{ flex: 1; margin: 0; }}
+.search-clear {{ flex: none; padding: 4px 10px; font-size: 16px; line-height: 1; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.search-clear:hover {{ background: var(--border); }}
 .clear-all {{ font-size: 12px; color: var(--muted); margin-left: 12px; }}
 .delete {{ font-size: 12px; color: var(--muted); margin-left: 8px; }}
 .history-actions {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
@@ -1232,7 +1249,7 @@ a.history-link:hover .title {{ text-decoration: underline; }}
 <h1>History ({count})</h1>
 <a class="clear-all" href="about:history?clear=1" onclick="return confirm('Are you sure you want to clear all history?')">Clear all history</a>
 </div>
-<input class="history-search" type="search" placeholder="Filter history" aria-label="Filter history" autocomplete="off" />
+<div class="search-wrap"><input class="history-search" type="search" placeholder="Filter history" aria-label="Filter history" autocomplete="off" /><button type="button" class="search-clear" aria-label="Clear filter">&times;</button></div>
 
 <div class="history-date-filter" role="group" aria-label="Filter by date"><button type="button" class="date-filter active" data-days="all">All</button> <button type="button" class="date-filter" data-days="1">Today</button> <button type="button" class="date-filter" data-days="2">Yesterday</button> <button type="button" class="date-filter" data-days="7">7 days</button> <button type="button" class="date-filter" data-days="30">30 days</button></div>
 <p class="history-no-results" id="history-no-results">No history matches your filter.</p>
@@ -1277,6 +1294,8 @@ function update(){{
   if (noResults) noResults.style.display = (query && !anyVisible) ? 'block' : 'none';
 }}
 input.addEventListener('input', update);
+  var clearBtn = document.querySelector('.search-clear');
+  if (clearBtn) clearBtn.addEventListener('click', function() {{ input.value = ''; update(); input.focus(); }});
 document.querySelectorAll('.history-date-filter .date-filter').forEach(function(btn){{
   btn.addEventListener('click', function(){{
     document.querySelectorAll('.history-date-filter .date-filter').forEach(function(b) {{ b.classList.remove('active'); }});

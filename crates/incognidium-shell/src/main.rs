@@ -432,6 +432,8 @@ struct App {
     find_select_start: usize,
     find_select_end: usize,
     find_case_sensitive: bool,
+    find_close_rect: Option<(f32, f32, f32, f32)>,
+    find_clear_rect: Option<(f32, f32, f32, f32)>,
     find_cursor_blink_start: Instant,
     find_cursor_blink_phase: bool,
     address_suggestions: Vec<AddressSuggestion>,
@@ -588,7 +590,7 @@ impl App {
             mouse_down: false,
             mouse_press_pos: (0.0, 0.0),
             selection: TextSelection::new(),
-            downloads: DownloadManager::new(),
+            downloads: DownloadManager::load(),
             external_css: String::new(),
             cached_layout: None,
             layout_dirty: true,
@@ -630,6 +632,8 @@ impl App {
             find_select_start: 0,
             find_select_end: 0,
             find_case_sensitive: false,
+            find_close_rect: None,
+            find_clear_rect: None,
             find_cursor_blink_start: Instant::now(),
             find_cursor_blink_phase: true,
             address_suggestions: Vec::new(),
@@ -2172,7 +2176,6 @@ impl App {
                 phys_cursor_x,
                 phys_cursor_y,
                 kb_hover,
-                self.modifiers.alt_key(),
             );
         }
 
@@ -2212,6 +2215,7 @@ impl App {
                 })
                 .collect();
             if !active_downloads.is_empty() {
+                let active_count = active_downloads.len();
                 let d = active_downloads[0];
                 let name = if d.filename.len() > 40 {
                     format!("{}…", &d.filename[..39])
@@ -2225,9 +2229,14 @@ impl App {
                         (d.bytes_received * 100) / t
                     }
                 });
-                Some(match progress {
-                    Some(pct) => format!("Downloading {} — {}%", name, pct),
-                    None => format!("Downloading {}...", name),
+                let file_status = match progress {
+                    Some(pct) => format!("{} — {}%", name, pct),
+                    None => format!("{}...", name),
+                };
+                Some(if active_count == 1 {
+                    format!("Downloading {}", file_status)
+                } else {
+                    format!("{} active downloads — {}", active_count, file_status)
                 })
             } else {
                 let title = self.current_page_title();
@@ -2747,6 +2756,7 @@ impl App {
                 .find(|(pb, _)| pb == btn)
                 .map(|(_, d)| *d)
                 .unwrap_or(Duration::ZERO);
+            let active_progress = chrome_ui::download_progress_summary(self.downloads.items());
             chrome_ui::draw_toolbar_button(
                 &mut full,
                 btn.x() * scale,
@@ -2758,6 +2768,7 @@ impl App {
                 scale,
                 is_loading,
                 self.downloads.active_count(),
+                active_progress,
                 &self.theme,
             );
         }
@@ -2949,12 +2960,16 @@ impl App {
         // Draw find bar overlay at the bottom of the chrome
         if self.find_bar_visible {
             let show_cursor = self.find_cursor_blink_phase;
-            Self::draw_find_bar(
+            let find_query = self.find_query.clone();
+            let theme = self.theme.clone();
+            self.draw_find_bar(
                 &mut full,
                 scale,
                 phys_width,
+                phys_cursor_x,
+                phys_cursor_y,
                 status_bar_h,
-                &self.find_query,
+                &find_query,
                 self.find_matches.len(),
                 self.find_current,
                 self.find_cursor_pos,
@@ -2963,7 +2978,7 @@ impl App {
                 self.find_select_end,
                 show_cursor,
                 self.find_case_sensitive,
-                &self.theme,
+                &theme,
             );
         }
 
@@ -3251,6 +3266,24 @@ impl App {
                 self.button_hint = Some(btn.hint().to_string());
                 self.request_redraw();
                 return;
+            }
+            // Find bar click: close button takes priority.
+            if self.find_bar_visible {
+                if let Some((cx, cy, cw, ch)) = self.find_close_rect {
+                    if phys_x >= cx && phys_x <= cx + cw && phys_y >= cy && phys_y <= cy + ch {
+                        self.close_find_bar();
+                        return;
+                    }
+                }
+            }
+            // Find bar click: clear-query button clears the query but keeps the bar open.
+            if self.find_bar_visible {
+                if let Some((cx, cy, cw, ch)) = self.find_clear_rect {
+                    if phys_x >= cx && phys_x <= cx + cw && phys_y >= cy && phys_y <= cy + ch {
+                        self.clear_find_query();
+                        return;
+                    }
+                }
             }
             // Find bar click: focus and place the text cursor.
             if self.find_bar_visible {
@@ -3845,7 +3878,16 @@ impl App {
             let gap = 4.0 * scale;
             let close_x = x + bar_w - pad - btn_size;
             let case_x = close_x - btn_size - gap;
-            let next_x = case_x - btn_size - gap;
+            let count_label = if self.find_matches.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.find_current + 1, self.find_matches.len())
+            };
+            let count_scale = scale * 0.65;
+            let count_text_w = measure_toolbar_text(&count_label, count_scale);
+            let count_w = (count_text_w + 8.0 * scale).max(btn_size);
+            let count_x = case_x - count_w - gap;
+            let next_x = count_x - btn_size - gap;
             let prev_x = next_x - btn_size - gap;
             let in_button = |bx: f32, by: f32| {
                 phys_x >= bx && phys_x <= bx + btn_size && phys_y >= by && phys_y <= by + btn_size
@@ -3918,7 +3960,7 @@ impl App {
             {
                 let mut current_items = self.dropdown_items(top_idx);
                 for &p in &path {
-                    if let MenuItem::Submenu(_, children) = &current_items[p] {
+                    if let MenuItem::Submenu(_, _, children) = &current_items[p] {
                         current_items = children.to_vec();
                     } else {
                         break;
@@ -3926,7 +3968,7 @@ impl App {
                 }
                 if item_idx < current_items.len() {
                     match &current_items[item_idx] {
-                        MenuItem::Item(label, _, _, _, display_override) => {
+                        MenuItem::Item(label, _, _, _, display_override, _) => {
                             let label = *label;
                             if display_override.is_some() {
                                 self.navigate(label);
@@ -3937,7 +3979,7 @@ impl App {
                             self.menu_open_path.clear();
                             self.menu_item_hover = None;
                         }
-                        MenuItem::Submenu(_, children) => {
+                        MenuItem::Submenu(_, _, children) => {
                             path.push(item_idx);
                             self.menu_open_path = path;
                             self.menu_item_hover =
@@ -4129,10 +4171,12 @@ impl App {
             }
         }
 
-        if self.handle_global_shortcut(event) {
-            return;
+        if self.menu_active.is_some() {
+            if self.handle_menu_keys(event) {
+                return;
+            }
         }
-        if self.handle_menu_keys(event) {
+        if self.handle_global_shortcut(event) {
             return;
         }
         if self.handle_console_key(event) {
@@ -5707,8 +5751,8 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, item)| match item {
-                MenuItem::Item(_, _, _, disabled, _) => !disabled,
-                MenuItem::Submenu(_, _) => false,
+                MenuItem::Item(_, _, _, disabled, _, _) => !disabled,
+                MenuItem::Submenu(_, _, _) => false,
             })
             .map(|(i, _)| i)
             .collect()
@@ -5754,7 +5798,18 @@ impl App {
         for offset in 1..=selectable.len() {
             let pos = (start + offset) % selectable.len();
             let idx = selectable[pos];
-            if let MenuItem::Item(label, _, _, _, display_override) = &items[idx] {
+            if Self::menu_item_access_key(&items[idx])
+                .and_then(|c| c.to_lowercase().next())
+                .map(|c| c == needle)
+                .unwrap_or(false)
+            {
+                return Some(idx);
+            }
+        }
+        for offset in 1..=selectable.len() {
+            let pos = (start + offset) % selectable.len();
+            let idx = selectable[pos];
+            if let MenuItem::Item(label, _, _, _, display_override, _) = &items[idx] {
                 let text = display_override.unwrap_or(label);
                 let first_lower = text.chars().next().and_then(|c| c.to_lowercase().next());
                 if first_lower == Some(needle) {
@@ -5767,13 +5822,25 @@ impl App {
 
     fn find_top_level_menu_by_letter(letter: char) -> Option<usize> {
         let needle = letter.to_lowercase().next().unwrap_or(letter);
-        MENU_BAR.iter().position(|item| {
-            let label = match item {
-                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _, _) => label,
-            };
-            let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
-            first_lower == Some(needle)
-        })
+        MENU_BAR
+            .iter()
+            .position(|item| {
+                Self::menu_item_access_key(item)
+                    .and_then(|c| c.to_lowercase().next())
+                    .map(|c| c == needle)
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                MENU_BAR.iter().position(|item| {
+                    let label = match item {
+                        MenuItem::Submenu(label, _, _) | MenuItem::Item(label, _, _, _, _, _) => {
+                            label
+                        }
+                    };
+                    let first_lower = label.chars().next().and_then(|c| c.to_lowercase().next());
+                    first_lower == Some(needle)
+                })
+            })
     }
 
     fn handle_menu_keys(&mut self, event: &KeyEvent) -> bool {
@@ -5783,10 +5850,10 @@ impl App {
         };
         let count = MENU_BAR.len();
         let items: Vec<MenuItem<'static>> = match &MENU_BAR[idx] {
-            MenuItem::Submenu("History", _) => self.history_dropdown_items(),
-            MenuItem::Submenu("Bookmarks", _) => self.bookmark_dropdown_items(),
-            MenuItem::Submenu("Tools", _) => self.tools_dropdown_items(),
-            MenuItem::Submenu(_, children) => children.to_vec(),
+            MenuItem::Submenu("History", _, _) => self.history_dropdown_items(),
+            MenuItem::Submenu("Bookmarks", _, _) => self.bookmark_dropdown_items(),
+            MenuItem::Submenu("Tools", _, _) => self.tools_dropdown_items(),
+            MenuItem::Submenu(_, _, children) => children.to_vec(),
             _ => Vec::new(),
         };
 
@@ -5804,7 +5871,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowRight) => {
                 if let Some(hover) = self.menu_item_hover {
-                    if let MenuItem::Submenu(_, children) = &items[hover] {
+                    if let MenuItem::Submenu(_, _, children) = &items[hover] {
                         if !children.is_empty() {
                             self.menu_open_path.push(hover);
                             self.menu_item_hover =
@@ -5833,7 +5900,7 @@ impl App {
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 if let Some(item_idx) = self.menu_item_hover {
-                    if let MenuItem::Item(label, _, _, _, display_override) = &items[item_idx] {
+                    if let MenuItem::Item(label, _, _, _, display_override, _) = &items[item_idx] {
                         if display_override.is_some() {
                             self.navigate(label);
                         } else {
@@ -5841,7 +5908,7 @@ impl App {
                         }
                         self.menu_active = None;
                         self.menu_item_hover = None;
-                    } else if let MenuItem::Submenu(_, children) = &items[item_idx] {
+                    } else if let MenuItem::Submenu(_, _, children) = &items[item_idx] {
                         if !children.is_empty() {
                             self.menu_open_path.push(item_idx);
                             self.menu_item_hover =
@@ -5858,18 +5925,28 @@ impl App {
                 self.request_redraw();
                 true
             }
-            Key::Character(ch)
-                if ch.chars().count() == 1
-                    && !self.modifiers.control_key()
-                    && !self.modifiers.alt_key()
-                    && !self.modifiers.super_key() =>
-            {
+            Key::Character(ch) if ch.chars().count() == 1 => {
                 if let Some(c) = ch.chars().next() {
-                    self.menu_item_hover =
-                        Self::find_menu_item_by_letter(&items, c, self.menu_item_hover);
-                    self.request_redraw();
+                    if self.modifiers.alt_key() {
+                        if let Some(idx) = Self::find_top_level_menu_by_letter(c) {
+                            self.menu_active = Some(idx);
+                            self.menu_open_path.clear();
+                            self.menu_item_hover = Self::next_selectable_menu_item(
+                                Self::item_children(&MENU_BAR[idx]),
+                                None,
+                                1,
+                            );
+                            self.request_redraw();
+                            return true;
+                        }
+                    } else if !self.modifiers.control_key() && !self.modifiers.super_key() {
+                        self.menu_item_hover =
+                            Self::find_menu_item_by_letter(&items, c, self.menu_item_hover);
+                        self.request_redraw();
+                        return true;
+                    }
                 }
-                true
+                false
             }
             _ => false,
         }
@@ -5877,10 +5954,10 @@ impl App {
 
     fn handle_submenu_keys(&mut self, event: &KeyEvent, root_items: &[MenuItem<'static>]) -> bool {
         let mut items = root_items;
-        let mut parent_items: Option<&[MenuItem<'static>]> = None;
+        let mut _parent_items: Option<&[MenuItem<'static>]> = None;
         for (depth, &idx) in self.menu_open_path.iter().enumerate() {
-            parent_items = Some(items);
-            if let MenuItem::Submenu(_, children) = &items[idx] {
+            _parent_items = Some(items);
+            if let MenuItem::Submenu(_, _, children) = &items[idx] {
                 items = children;
             } else {
                 // Path points to a leaf; close invalid submenu state.
@@ -5899,7 +5976,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowRight) => {
                 if let Some(hover) = self.menu_item_hover {
-                    if let MenuItem::Submenu(_, children) = &items[hover] {
+                    if let MenuItem::Submenu(_, _, children) = &items[hover] {
                         if !children.is_empty() {
                             self.menu_open_path.push(hover);
                             self.menu_item_hover =
@@ -5925,7 +6002,7 @@ impl App {
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 if let Some(item_idx) = self.menu_item_hover {
-                    if let MenuItem::Item(label, _, _, _, display_override) = &items[item_idx] {
+                    if let MenuItem::Item(label, _, _, _, display_override, _) = &items[item_idx] {
                         if display_override.is_some() {
                             self.navigate(label);
                         } else {
@@ -5934,7 +6011,7 @@ impl App {
                         self.menu_active = None;
                         self.menu_item_hover = None;
                         self.menu_open_path.clear();
-                    } else if let MenuItem::Submenu(_, children) = &items[item_idx] {
+                    } else if let MenuItem::Submenu(_, _, children) = &items[item_idx] {
                         if !children.is_empty() {
                             self.menu_open_path.push(item_idx);
                             self.menu_item_hover =
@@ -5952,18 +6029,28 @@ impl App {
                 self.request_redraw();
                 true
             }
-            Key::Character(ch)
-                if ch.chars().count() == 1
-                    && !self.modifiers.control_key()
-                    && !self.modifiers.alt_key()
-                    && !self.modifiers.super_key() =>
-            {
+            Key::Character(ch) if ch.chars().count() == 1 => {
                 if let Some(c) = ch.chars().next() {
-                    self.menu_item_hover =
-                        Self::find_menu_item_by_letter(items, c, self.menu_item_hover);
-                    self.request_redraw();
+                    if self.modifiers.alt_key() {
+                        if let Some(idx) = Self::find_top_level_menu_by_letter(c) {
+                            self.menu_active = Some(idx);
+                            self.menu_open_path.clear();
+                            self.menu_item_hover = Self::next_selectable_menu_item(
+                                Self::item_children(&MENU_BAR[idx]),
+                                None,
+                                1,
+                            );
+                            self.request_redraw();
+                            return true;
+                        }
+                    } else if !self.modifiers.control_key() && !self.modifiers.super_key() {
+                        self.menu_item_hover =
+                            Self::find_menu_item_by_letter(items, c, self.menu_item_hover);
+                        self.request_redraw();
+                        return true;
+                    }
                 }
-                true
+                false
             }
             _ => false,
         }
@@ -6213,6 +6300,23 @@ impl App {
                 self.request_redraw();
                 true
             }
+            Key::Character(ch) if alt && ch.chars().count() == 1 => {
+                // Alt+letter opens the matching top-level menu (e.g. Alt+F for File).
+                if let Some(c) = ch.chars().next() {
+                    if let Some(idx) = Self::find_top_level_menu_by_letter(c) {
+                        self.menu_active = Some(idx);
+                        self.menu_open_path.clear();
+                        self.menu_item_hover = Self::next_selectable_menu_item(
+                            Self::item_children(&MENU_BAR[idx]),
+                            None,
+                            1,
+                        );
+                        self.request_redraw();
+                        return true;
+                    }
+                }
+                false
+            }
             Key::Named(NamedKey::Escape) if self.menu_active.is_some() => {
                 self.menu_active = None;
                 self.menu_open_path.clear();
@@ -6247,22 +6351,7 @@ impl App {
                 self.focus_address_bar();
                 true
             }
-            Key::Character(ch) if alt && ch.chars().count() == 1 => {
-                // Alt+letter opens the matching top-level menu (e.g. Alt+F for File).
-                if let Some(c) = ch.chars().next() {
-                    if let Some(idx) = Self::find_top_level_menu_by_letter(c) {
-                        self.menu_active = Some(idx);
-                        self.menu_item_hover = Self::next_selectable_menu_item(
-                            Self::item_children(&MENU_BAR[idx]),
-                            None,
-                            1,
-                        );
-                        self.request_redraw();
-                        return true;
-                    }
-                }
-                false
-            }
+
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("u") => {
                 self.navigate("about:source");
                 true
@@ -6644,17 +6733,31 @@ impl App {
         }
     }
 
-    fn menu_bar_layout(scale: f32) -> Vec<(f32, f32, &'static str, &'static [MenuItem<'static>])> {
+    fn menu_bar_layout(
+        scale: f32,
+    ) -> Vec<(
+        f32,
+        f32,
+        &'static str,
+        &'static [MenuItem<'static>],
+        Option<char>,
+    )> {
         let start = 14.0 * scale;
         let pad_x = 16.0 * scale;
         let mut x = start;
         let mut out = Vec::new();
         for entry in MENU_BAR {
             match entry {
-                MenuItem::Submenu(label, _) | MenuItem::Item(label, _, _, _, _) => {
+                MenuItem::Submenu(label, _, _) | MenuItem::Item(label, _, _, _, _, _) => {
                     let text_w = measure_toolbar_text(label, scale);
                     let width = text_w + pad_x * 2.0;
-                    out.push((x, width, *label, Self::item_children(entry)));
+                    out.push((
+                        x,
+                        width,
+                        *label,
+                        Self::item_children(entry),
+                        Self::menu_item_access_key(entry),
+                    ));
                     x += width;
                 }
             }
@@ -6665,8 +6768,8 @@ impl App {
     fn item_children(item: &'static MenuItem<'static>) -> &'static [MenuItem<'static>] {
         const EMPTY: &[MenuItem<'static>] = &[];
         match item {
-            MenuItem::Submenu(_, children) => children,
-            MenuItem::Item(_, _, _, _, _) => EMPTY,
+            MenuItem::Submenu(_, _, children) => children,
+            MenuItem::Item(_, _, _, _, _, _) => EMPTY,
         }
     }
 
@@ -6675,9 +6778,9 @@ impl App {
     fn dropdown_items(&self, top_idx: usize) -> Vec<MenuItem<'static>> {
         let base = Self::item_children(&MENU_BAR[top_idx]);
         match &MENU_BAR[top_idx] {
-            MenuItem::Submenu("History", _) => self.history_dropdown_items(),
-            MenuItem::Submenu("Bookmarks", _) => self.bookmark_dropdown_items(),
-            MenuItem::Submenu("Tools", _) => self.tools_dropdown_items(),
+            MenuItem::Submenu("History", _, _) => self.history_dropdown_items(),
+            MenuItem::Submenu("Bookmarks", _, _) => self.bookmark_dropdown_items(),
+            MenuItem::Submenu("Tools", _, _) => self.tools_dropdown_items(),
             _ => base.to_vec(),
         }
     }
@@ -6697,7 +6800,7 @@ impl App {
         let max_text_w = items
             .iter()
             .map(|item| match item {
-                MenuItem::Item(label, shortcut, _, _, display_override) => {
+                MenuItem::Item(label, shortcut, _, _, display_override, _) => {
                     let display = display_override.unwrap_or(label);
                     let label_w = measure_toolbar_text(display, scale);
                     let base = check_col + check_gap + label_w;
@@ -6706,7 +6809,7 @@ impl App {
                         None => base,
                     }
                 }
-                MenuItem::Submenu(label, _) => {
+                MenuItem::Submenu(label, _, _) => {
                     let label_w = measure_toolbar_text(*label, scale);
                     check_col + check_gap + label_w + pad + measure_toolbar_text("▶", scale)
                 }
@@ -6762,7 +6865,7 @@ impl App {
             } else {
                 (dx, dy + 6.0 * scale + p as f32 * line_h, dw, line_h)
             };
-            if let MenuItem::Submenu(_, children) = &current_items[p] {
+            if let MenuItem::Submenu(_, _, children) = &current_items[p] {
                 let rect = Self::submenu_panel_rect_from_parent(
                     scale,
                     item_rect,
@@ -6813,7 +6916,7 @@ impl App {
         if item_idx >= items.len() {
             return None;
         }
-        if let MenuItem::Submenu(_, children) = &items[item_idx] {
+        if let MenuItem::Submenu(_, _, children) = &items[item_idx] {
             if !children.is_empty() {
                 let parent_rect = (dx, dy + 6.0 * scale + item_idx as f32 * line_h, dw, line_h);
                 let rect = Self::submenu_panel_rect_from_parent(
@@ -6869,7 +6972,7 @@ impl App {
         if item_idx >= items.len() {
             return None;
         }
-        if let MenuItem::Submenu(_, children) = &items[item_idx] {
+        if let MenuItem::Submenu(_, _, children) = &items[item_idx] {
             if !children.is_empty() {
                 let parent_rect = (dx, dy + 6.0 * scale + item_idx as f32 * line_h, dw, line_h);
                 let rect = Self::submenu_panel_rect_from_parent(
@@ -6913,19 +7016,40 @@ impl App {
         fg: (u8, u8, u8),
         accent: (u8, u8, u8),
         scale: f32,
-        show_accelerator: bool,
+        access_key: Option<char>,
     ) {
         draw_toolbar_text(pixmap, x, y, label, fg.0, fg.1, fg.2, scale);
-        if show_accelerator {
-            if let Some(c) = label.chars().next() {
-                let before: String = std::iter::once(c).collect();
-                let char_w = measure_toolbar_text(&before, scale);
+        if let Some(key) = access_key {
+            let key_lower = key.to_lowercase().next().unwrap_or(key);
+            if let Some((pos, key_char)) = label.chars().enumerate().find(|(_, c)| {
+                c.to_lowercase()
+                    .next()
+                    .map(|lc| lc == key_lower)
+                    .unwrap_or(false)
+            }) {
+                let before: String = label.chars().take(pos).collect();
+                let before_w = measure_toolbar_text(&before, scale);
+                let key_char_w = measure_toolbar_text(&key_char.to_string(), scale);
                 let line_y = y + 3.0 * scale;
                 let line_h = (1.0 * scale).max(1.0);
                 draw_toolbar_rect(
-                    pixmap, x, line_y, char_w, line_h, accent.0, accent.1, accent.2,
+                    pixmap,
+                    x + before_w,
+                    line_y,
+                    key_char_w,
+                    line_h,
+                    accent.0,
+                    accent.1,
+                    accent.2,
                 );
             }
+        }
+    }
+
+    fn menu_item_access_key(item: &MenuItem<'_>) -> Option<char> {
+        match item {
+            MenuItem::Item(_, _, _, _, _, access_key) => *access_key,
+            MenuItem::Submenu(_, access_key, _) => *access_key,
         }
     }
 
@@ -6938,19 +7062,20 @@ impl App {
         alt_held: bool,
         theme: &Theme,
     ) {
+        let _ = alt_held;
         let layout = Self::menu_bar_layout(scale);
         let (cx, cy) = (cursor_x, cursor_y);
         let hover_idx = if cy >= 0.0 && cy <= MENU_BAR_HEIGHT as f32 * scale {
             layout
                 .iter()
-                .position(|(x, w, _, _)| cx >= *x && cx <= x + w)
+                .position(|(x, w, _, _, _)| cx >= *x && cx <= x + w)
         } else {
             None
         };
         let line_h = 14.0 * scale;
         let text_pad = 16.0 * scale;
         let text_y = (MENU_BAR_HEIGHT as f32 * scale - line_h) * 0.5 + line_h * 0.62;
-        for (i, (x, width, label, _)) in layout.iter().enumerate() {
+        for (i, (x, width, label, _, access_key)) in layout.iter().enumerate() {
             let active = menu_active == Some(i);
             let hovered = hover_idx == Some(i);
             let pill_h = MENU_BAR_HEIGHT as f32 * scale - 8.0 * scale;
@@ -6977,7 +7102,7 @@ impl App {
                     fg,
                     theme.accent,
                     scale,
-                    alt_held,
+                    *access_key,
                 );
             } else if hovered {
                 let bg = theme.menu_hover_bg;
@@ -7001,7 +7126,7 @@ impl App {
                     fg,
                     theme.accent,
                     scale,
-                    alt_held,
+                    *access_key,
                 );
             } else {
                 let fg = theme.chrome_fg;
@@ -7013,7 +7138,7 @@ impl App {
                     fg,
                     theme.accent,
                     scale,
-                    alt_held,
+                    *access_key,
                 );
             }
         }
@@ -7024,11 +7149,10 @@ impl App {
         full: &mut Pixmap,
         scale: f32,
         idx: usize,
-        layout: &[(f32, f32, &str, &[MenuItem<'static>])],
+        layout: &[(f32, f32, &str, &[MenuItem<'static>], Option<char>)],
         cursor_x: f32,
         cursor_y: f32,
         kb_hover: Option<usize>,
-        alt_held: bool,
     ) {
         let (dx, dy, dw, dh) = self.menu_dropdown_rect(scale, idx, layout);
         let line_h = 24.0 * scale;
@@ -7086,13 +7210,20 @@ impl App {
             let item_y = iy + line_h * 0.68;
             let hovered = hover_item == Some(i);
             let label_x = dx + pad + check_col + check_gap;
-            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _));
+            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _, _));
             let mut submenu_open = false;
             if item_is_submenu && !open_submenu_path.is_empty() && open_submenu_path[0] == i {
                 submenu_open = true;
             }
             match item {
-                MenuItem::Item(label, shortcut, separator_after, _disabled, display_override) => {
+                MenuItem::Item(
+                    label,
+                    shortcut,
+                    separator_after,
+                    _disabled,
+                    display_override,
+                    access_key,
+                ) => {
                     let display = display_override.unwrap_or(label);
                     if hovered {
                         draw_rounded_rect(
@@ -7164,7 +7295,7 @@ impl App {
                         (r, g, b),
                         theme.accent,
                         scale,
-                        alt_held,
+                        *access_key,
                     );
                     if self.is_menu_item_checked(label) {
                         let check = "✓";
@@ -7195,7 +7326,7 @@ impl App {
                         );
                     }
                 }
-                MenuItem::Submenu(label, _children) => {
+                MenuItem::Submenu(label, access_key, _children) => {
                     if hovered || submenu_open {
                         draw_rounded_rect(
                             full,
@@ -7222,7 +7353,7 @@ impl App {
                         fg,
                         theme.accent,
                         scale,
-                        alt_held,
+                        *access_key,
                     );
                     let arrow = "▶";
                     let arrow_w = measure_toolbar_text(arrow, scale);
@@ -7243,7 +7374,6 @@ impl App {
                             child_path,
                             self.menu_item_hover,
                             theme,
-                            alt_held,
                         );
                     }
                 }
@@ -7263,7 +7393,6 @@ impl App {
         open_path: &[usize],
         kb_hover: Option<usize>,
         theme: &Theme,
-        alt_held: bool,
     ) {
         let line_h = 24.0 * scale;
         let pad = 14.0 * scale;
@@ -7328,13 +7457,20 @@ impl App {
             let item_y = iy + line_h * 0.68;
             let hovered = hover_item == Some(i);
             let label_x = dx + pad + check_col + check_gap;
-            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _));
+            let item_is_submenu = matches!(item, MenuItem::Submenu(_, _, _));
             let mut submenu_open = false;
             if item_is_submenu && !open_submenu_path.is_empty() && open_submenu_path[0] == i {
                 submenu_open = true;
             }
             match item {
-                MenuItem::Item(label, _shortcut, separator_after, _disabled, display_override) => {
+                MenuItem::Item(
+                    label,
+                    _shortcut,
+                    separator_after,
+                    _disabled,
+                    display_override,
+                    access_key,
+                ) => {
                     let display = display_override.unwrap_or(label);
                     if hovered {
                         draw_rounded_rect(
@@ -7362,7 +7498,7 @@ impl App {
                         (r, g, b),
                         theme.accent,
                         scale,
-                        alt_held,
+                        *access_key,
                     );
                     if i + 1 < items.len() && *separator_after {
                         let sep = theme.toolbar_border;
@@ -7378,7 +7514,7 @@ impl App {
                         );
                     }
                 }
-                MenuItem::Submenu(label, _children) => {
+                MenuItem::Submenu(label, access_key, _children) => {
                     if hovered || submenu_open {
                         draw_rounded_rect(
                             full,
@@ -7405,7 +7541,7 @@ impl App {
                         fg,
                         theme.accent,
                         scale,
-                        alt_held,
+                        *access_key,
                     );
                     let arrow = "▶";
                     let arrow_w = measure_toolbar_text(arrow, scale);
@@ -7426,7 +7562,6 @@ impl App {
                             child_path,
                             kb_hover,
                             theme,
-                            alt_held,
                         );
                     }
                 }
@@ -7640,9 +7775,9 @@ impl App {
         &self,
         scale: f32,
         idx: usize,
-        layout: &[(f32, f32, &str, &[MenuItem<'static>])],
+        layout: &[(f32, f32, &str, &[MenuItem<'static>], Option<char>)],
     ) -> (f32, f32, f32, f32) {
-        let (x, label_w, _label, items) = layout[idx];
+        let (x, label_w, _label, items, _access_key) = layout[idx];
         let items: Vec<MenuItem<'static>> = if _label == "History" {
             self.history_dropdown_items()
         } else if _label == "Bookmarks" {
@@ -7659,7 +7794,7 @@ impl App {
         let max_text_w = items
             .iter()
             .map(|item| match item {
-                MenuItem::Item(label, shortcut, _, _, display_override) => {
+                MenuItem::Item(label, shortcut, _, _, display_override, _) => {
                     let display = display_override.unwrap_or(label);
                     let label_w = measure_toolbar_text(display, scale);
                     let base = check_col + check_gap + label_w;
@@ -7668,7 +7803,7 @@ impl App {
                         None => base,
                     }
                 }
-                MenuItem::Submenu(label, _) => {
+                MenuItem::Submenu(label, _, _) => {
                     let label_w = measure_toolbar_text(*label, scale);
                     check_col + check_gap + label_w + pad + measure_toolbar_text("▶", scale)
                 }
@@ -7693,8 +7828,24 @@ impl App {
         self.find_select_end = 0;
         self.find_cursor_blink_start = Instant::now();
         self.find_cursor_blink_phase = true;
+        self.find_clear_rect = None;
         self.request_redraw();
     }
+
+    fn clear_find_query(&mut self) {
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.find_cursor_pos = 0;
+        self.find_all_selected = false;
+        self.find_select_start = 0;
+        self.find_select_end = 0;
+        self.find_cursor_blink_start = Instant::now();
+        self.find_cursor_blink_phase = true;
+        self.find_clear_rect = None;
+        self.request_redraw();
+    }
+
     fn draw_find_highlights(
         full: &mut Pixmap,
         scale: f32,
@@ -7722,9 +7873,12 @@ impl App {
     }
 
     fn draw_find_bar(
+        &mut self,
         full: &mut Pixmap,
         scale: f32,
         phys_width: u32,
+        phys_cursor_x: f32,
+        phys_cursor_y: f32,
         status_bar_h: f32,
         query: &str,
         match_count: usize,
@@ -7764,6 +7918,12 @@ impl App {
 
         // Close button on the far right.
         let close_x = x + bar_w - pad - btn_size;
+        let close_rect = (close_x, btn_y, btn_size, btn_size);
+        let hovered = phys_cursor_x >= close_x
+            && phys_cursor_x <= close_x + btn_size
+            && phys_cursor_y >= btn_y
+            && phys_cursor_y <= btn_y + btn_size;
+        let close_bg = if hovered { theme.button_hover } else { bg };
         draw_rounded_rect(
             full,
             close_x,
@@ -7771,23 +7931,28 @@ impl App {
             btn_size,
             btn_size,
             3.0 * scale,
-            fg.0,
-            fg.1,
-            fg.2,
+            close_bg.0,
+            close_bg.1,
+            close_bg.2,
         );
+        if self.mouse_down && hovered {
+            let shadow = theme.toolbar_shadow;
+            draw_toolbar_rect(
+                full,
+                close_x + 1.0 * scale,
+                btn_y + btn_size - 2.0 * scale,
+                btn_size - 2.0 * scale,
+                2.0 * scale,
+                shadow.0,
+                shadow.1,
+                shadow.2,
+            );
+        }
         let cx = close_x + btn_size * 0.5;
-        let cy = btn_y + btn_size * 0.72;
-        let cross_size = 5.0 * scale;
-        draw_toolbar_text(
-            full,
-            cx - cross_size * 0.3,
-            cy - cross_size * 0.5,
-            "×",
-            bg.0,
-            bg.1,
-            bg.2,
-            scale,
-        );
+        let cy = btn_y + btn_size * 0.5;
+        let cross_r = btn_size * 0.22;
+        draw_clear_icon(full, cx, cy, cross_r, fg);
+        self.find_close_rect = Some(close_rect);
 
         // Case-sensitivity toggle to the left of navigation buttons.
         let case_x = close_x - btn_size - gap;
@@ -7820,9 +7985,38 @@ impl App {
             scale * 0.65,
         );
 
-        // Next / previous match buttons to the left of close.
-        let next_x = case_x - btn_size - gap;
+        // Match counter to the left of the case toggle.
+        let count_label = if match_count == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", current + 1, match_count)
+        };
+        let count_scale = scale * 0.65;
+        let count_text_w = measure_toolbar_text(&count_label, count_scale);
+        let count_w = (count_text_w + 8.0 * scale).max(btn_size);
+        let count_x = case_x - count_w - gap;
+
+        // Next / previous match buttons to the left of the counter.
+        let next_x = count_x - btn_size - gap;
         let prev_x = next_x - btn_size - gap;
+
+        // Draw the match counter.
+        let count_fg = if match_count == 0 {
+            theme.button_disabled
+        } else {
+            fg
+        };
+        draw_toolbar_text(
+            full,
+            count_x + (count_w - count_text_w) * 0.5,
+            btn_y + btn_size * 0.72,
+            &count_label,
+            count_fg.0,
+            count_fg.1,
+            count_fg.2,
+            count_scale,
+        );
+
         let chev_s = btn_size * 0.35;
         let chev_cy = btn_y + btn_size * 0.5;
         let chev_fg = if match_count == 0 {
@@ -7888,27 +8082,20 @@ impl App {
         }
 
         let display_query = query.to_string();
-        let case_badge = if case_sensitive { " [Aa]" } else { "" };
-        let mut label = if match_count == 0 {
-            format!("{}{} — No matches", display_query, case_badge)
+        let mut label = display_query.clone();
+        let clear_btn_size = 14.0 * scale;
+        let clear_margin = 4.0 * scale;
+        let show_clear = !query.is_empty();
+        let available_text_w = if show_clear {
+            (max_label_w - clear_btn_size - clear_margin).max(0.0)
         } else {
-            format!(
-                "{}{} ({}/{})",
-                display_query,
-                case_badge,
-                current + 1,
-                match_count
-            )
+            max_label_w
         };
-        // Trim from the left if the combined label overflows.
-        while measure_toolbar_text(&label, scale) > max_label_w && label.len() > 1 {
+        // Trim from the left if the query overflows.
+        while measure_toolbar_text(&label, scale) > available_text_w && label.len() > 1 {
             label.remove(0);
         }
-        let visible_text = if match_count == 0 {
-            &label
-        } else {
-            label.rfind(" (").map(|idx| &label[..idx]).unwrap_or(&label)
-        };
+        let visible_text = label.as_str();
         draw_toolbar_text(
             full,
             text_x,
@@ -7919,6 +8106,35 @@ impl App {
             text_color.2,
             scale,
         );
+
+        // Inline clear button at the right end of the query text area.
+        if show_clear {
+            let clear_x = text_x + available_text_w + clear_margin * 0.5;
+            let clear_y = y + (h - clear_btn_size) * 0.5;
+            self.find_clear_rect = Some((clear_x, clear_y, clear_btn_size, clear_btn_size));
+            let hovered = phys_cursor_x >= clear_x
+                && phys_cursor_x <= clear_x + clear_btn_size
+                && phys_cursor_y >= clear_y
+                && phys_cursor_y <= clear_y + clear_btn_size;
+            let clear_bg = if hovered { theme.button_hover } else { bg };
+            draw_rounded_rect(
+                full,
+                clear_x,
+                clear_y,
+                clear_btn_size,
+                clear_btn_size,
+                3.0 * scale,
+                clear_bg.0,
+                clear_bg.1,
+                clear_bg.2,
+            );
+            let cx = clear_x + clear_btn_size * 0.5;
+            let cy = clear_y + clear_btn_size * 0.5;
+            let cross_r = clear_btn_size * 0.22;
+            draw_clear_icon(full, cx, cy, cross_r, fg);
+        } else {
+            self.find_clear_rect = None;
+        }
 
         // Selection highlight.
         let has_range = select_start != select_end;
@@ -7931,7 +8147,10 @@ impl App {
                 let s = select_start.min(select_end);
                 let e = select_start.max(select_end).min(query_len);
                 // Account for characters trimmed from the left of the label.
-                let trim_chars = display_query.len().saturating_sub(visible_text.len());
+                let trim_chars = display_query
+                    .chars()
+                    .count()
+                    .saturating_sub(visible_text.chars().count());
                 (s.saturating_sub(trim_chars), e.saturating_sub(trim_chars))
             };
             let sel_x_offset =
@@ -7972,7 +8191,10 @@ impl App {
 
         // Blinking caret when no selection and cursor is inside the visible text.
         if show_cursor && !all_selected && !has_range {
-            let trim_chars = display_query.len().saturating_sub(visible_text.len());
+            let trim_chars = display_query
+                .chars()
+                .count()
+                .saturating_sub(visible_text.chars().count());
             let visible_cursor_pos = cursor_pos.saturating_sub(trim_chars);
             let before: String = visible_text.chars().take(visible_cursor_pos).collect();
             let cx = text_x + measure_toolbar_text(&before, scale);
@@ -8744,10 +8966,10 @@ impl App {
             } else {
                 Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
             };
-            items.push(MenuItem::Item(url, None, false, false, Some(title)));
+            items.push(MenuItem::Item(url, None, false, false, Some(title), None));
         }
         if let Some(last) = items.last_mut() {
-            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+            if let MenuItem::Item(_, _, ref mut sep, _, _, _) = last {
                 *sep = true;
             }
         }
@@ -8777,7 +8999,7 @@ impl App {
         let base = MENU_BAR
             .iter()
             .find_map(|entry| match entry {
-                MenuItem::Submenu("History", children) => Some(*children),
+                MenuItem::Submenu("History", _, children) => Some(*children),
                 _ => None,
             })
             .unwrap_or(&[]);
@@ -8785,7 +9007,14 @@ impl App {
         if self.history_menu_items.is_empty() {
             children.splice(
                 3..3,
-                [MenuItem::Item("No recent history", None, false, true, None)],
+                [MenuItem::Item(
+                    "No recent history",
+                    None,
+                    false,
+                    true,
+                    None,
+                    None,
+                )],
             );
         } else {
             children.splice(3..3, self.history_menu_items.iter().copied());
@@ -8818,7 +9047,7 @@ impl App {
                 } else {
                     Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
                 };
-                root.push(MenuItem::Item(url, None, false, false, Some(title)));
+                root.push(MenuItem::Item(url, None, false, false, Some(title), None));
             }
         }
 
@@ -8852,15 +9081,19 @@ impl App {
                     } else {
                         Self::leak_string(Self::truncate_display(title_raw, 60).to_string())
                     };
-                    children.push(MenuItem::Item(url, None, false, false, Some(title)));
+                    children.push(MenuItem::Item(url, None, false, false, Some(title), None));
                 }
             }
             let label = Self::leak_string(Self::truncate_display(&folder, 60).to_string());
-            root.push(MenuItem::Submenu(label, Self::leak_menu_slice(children)));
+            root.push(MenuItem::Submenu(
+                label,
+                None,
+                Self::leak_menu_slice(children),
+            ));
         }
 
         if let Some(last) = root.last_mut() {
-            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+            if let MenuItem::Item(_, _, ref mut sep, _, _, _) = last {
                 *sep = true;
             }
         }
@@ -8877,7 +9110,7 @@ impl App {
         let base = MENU_BAR
             .iter()
             .find_map(|entry| match entry {
-                MenuItem::Submenu("Bookmarks", children) => Some(*children),
+                MenuItem::Submenu("Bookmarks", _, children) => Some(*children),
                 _ => None,
             })
             .unwrap_or(&[]);
@@ -8885,7 +9118,14 @@ impl App {
         if self.bookmark_menu_items.is_empty() {
             children.splice(
                 3..3,
-                [MenuItem::Item("No bookmarks yet", None, false, true, None)],
+                [MenuItem::Item(
+                    "No bookmarks yet",
+                    None,
+                    false,
+                    true,
+                    None,
+                    None,
+                )],
             );
         } else {
             children.splice(3..3, self.bookmark_menu_items.iter().copied());
@@ -8912,10 +9152,10 @@ impl App {
                 &d.filename
             };
             let display = Self::leak_string(Self::truncate_display(display, 60).to_string());
-            items.push(MenuItem::Item(url, None, false, false, Some(display)));
+            items.push(MenuItem::Item(url, None, false, false, Some(display), None));
         }
         if let Some(last) = items.last_mut() {
-            if let MenuItem::Item(_, _, ref mut sep, _, _) = last {
+            if let MenuItem::Item(_, _, ref mut sep, _, _, _) = last {
                 *sep = true;
             }
         }
@@ -8930,7 +9170,7 @@ impl App {
         let base = MENU_BAR
             .iter()
             .find_map(|entry| match entry {
-                MenuItem::Submenu("Tools", children) => Some(*children),
+                MenuItem::Submenu("Tools", _, children) => Some(*children),
                 _ => None,
             })
             .unwrap_or(&[]);
@@ -8945,6 +9185,7 @@ impl App {
                     None,
                     false,
                     true,
+                    None,
                     None,
                 )],
             );
@@ -9253,7 +9494,7 @@ impl App {
             if inside_dropdown {
                 let rel_y = y - dy - 6.0 * scale;
                 let item_idx = (rel_y / line_h).floor() as usize;
-                let (_, _, label, items) = layout[idx];
+                let (_, _, label, items, _) = layout[idx];
                 let items: Vec<MenuItem<'static>> = if label == "History" {
                     self.history_dropdown_items()
                 } else if label == "Bookmarks" {
@@ -9264,7 +9505,7 @@ impl App {
                     items.to_vec()
                 };
                 if item_idx < items.len() {
-                    if let MenuItem::Item(label, _, _, _, display_override) = items[item_idx] {
+                    if let MenuItem::Item(label, _, _, _, display_override, _) = items[item_idx] {
                         if display_override.is_some() {
                             self.navigate(label);
                         } else {
@@ -9291,7 +9532,7 @@ impl App {
         // Check top-level labels
         if let Some(idx) = layout
             .iter()
-            .position(|(x0, w, _, _)| x >= *x0 && x <= x0 + w)
+            .position(|(x0, w, _, _, _)| x >= *x0 && x <= x0 + w)
         {
             self.menu_active = Some(idx);
             self.menu_item_hover = None;
@@ -9678,6 +9919,23 @@ impl App {
         self.button_hint_until = Some(Instant::now() + Duration::from_secs(2));
         self.request_redraw();
     }
+
+    /// Re-render the about:downloads page while preserving scroll position so
+    /// progress and status changes are visible without a manual reload.
+    fn refresh_downloads_page(&mut self) {
+        if !self.current_url.starts_with("about:downloads") {
+            return;
+        }
+        let html = chrome_ui::build_downloads_page(self.downloads.items(), &self.theme);
+        self.html_content = html;
+        self.image_cache.clear();
+        self.external_css.clear();
+        self.js_modified_doc = None;
+        self.cached_layout = None;
+        self.layout_dirty = true;
+        self.render();
+        self.request_redraw();
+    }
 }
 
 pub(crate) fn is_download_url(href: &str) -> bool {
@@ -9912,7 +10170,7 @@ impl ApplicationHandler for App {
                     if phys_y >= 0.0 && phys_y <= MENU_BAR_HEIGHT as f32 * scale {
                         if let Some(new_idx) = layout
                             .iter()
-                            .position(|(x, w, _, _)| phys_x >= *x && phys_x <= x + w)
+                            .position(|(x, w, _, _, _)| phys_x >= *x && phys_x <= x + w)
                         {
                             if new_idx != idx {
                                 self.menu_active = Some(new_idx);
@@ -10218,7 +10476,13 @@ impl ApplicationHandler for App {
         }
         // Check for download updates from background threads and surface
         // completion/failure hints transiently in the status bar.
-        let completed = self.downloads.drain_updates();
+        let (completed, downloads_changed) = self.downloads.drain_updates();
+        if downloads_changed
+            && (self.current_url == "about:downloads"
+                || self.current_url.starts_with("about:downloads?"))
+        {
+            self.refresh_downloads_page();
+        }
         if !completed.is_empty() {
             self.refresh_download_menu_items();
             for (filename, status) in completed {
@@ -10757,7 +11021,13 @@ fn find_bar_cursor_index(
     let gap = 4.0 * scale;
     let close_x = x + bar_w - pad - btn_size;
     let case_x = close_x - btn_size - gap;
-    let next_x = case_x - btn_size - gap;
+    // Reserve the same counter width used in draw_find_bar.
+    let count_label = "0/0".to_string();
+    let count_scale = scale * 0.65;
+    let count_text_w = measure_toolbar_text(&count_label, count_scale);
+    let count_w = (count_text_w + 8.0 * scale).max(btn_size);
+    let count_x = case_x - count_w - gap;
+    let next_x = count_x - btn_size - gap;
     let prev_x = next_x - btn_size - gap;
     let text_x = x + pad;
     let max_text_w = prev_x - x - pad * 2.0;
@@ -11848,8 +12118,16 @@ enum MenuItem<'a> {
     /// - checked/toggled item
     /// - optional display override for the label (used for dynamic items where
     ///   the internal label is the URL/command and the shown text differs)
-    Item(&'a str, Option<&'a str>, bool, bool, Option<&'a str>),
-    Submenu(&'a str, &'a [MenuItem<'a>]),
+    /// - optional access-key character (mnemonic underlined when Alt is held)
+    Item(
+        &'a str,
+        Option<&'a str>,
+        bool,
+        bool,
+        Option<&'a str>,
+        Option<char>,
+    ),
+    Submenu(&'a str, Option<char>, &'a [MenuItem<'a>]),
 }
 
 const fn mi(
@@ -11857,96 +12135,122 @@ const fn mi(
     shortcut: Option<&'static str>,
     separator: bool,
     checked: bool,
+    access_key: Option<char>,
 ) -> MenuItem<'static> {
-    MenuItem::Item(label, shortcut, separator, checked, None)
+    MenuItem::Item(label, shortcut, separator, checked, None, access_key)
 }
 
 const MENU_BAR: &[MenuItem<'static>] = &[
     MenuItem::Submenu(
         "File",
+        Some('F'),
         &[
-            mi("New Tab", Some("Ctrl+T"), false, false),
-            mi("New Window", Some("Ctrl+N"), false, false),
-            mi("Open Location...", Some("Ctrl+L"), false, false),
-            mi("Save Page As...", None, false, false),
-            mi("Close Window", Some("Ctrl+W"), true, false),
-            mi("Quit", Some("Ctrl+Q"), false, false),
+            mi("New Tab", Some("Ctrl+T"), false, false, Some('N')),
+            mi("New Window", Some("Ctrl+N"), false, false, Some('W')),
+            mi("Open Location...", Some("Ctrl+L"), false, false, Some('O')),
+            mi("Save Page As...", None, false, false, Some('S')),
+            mi("Close Window", Some("Ctrl+W"), true, false, None),
+            mi("Quit", Some("Ctrl+Q"), false, false, None),
         ],
     ),
     MenuItem::Submenu(
         "Edit",
+        Some('E'),
         &[
-            mi("Undo", Some("Ctrl+Z"), false, false),
-            mi("Cut", Some("Ctrl+X"), false, false),
-            mi("Copy", Some("Ctrl+C"), false, false),
-            mi("Paste", Some("Ctrl+V"), false, false),
-            mi("Select All", Some("Ctrl+A"), false, false),
-            mi("Copy Page Address", None, true, false),
-            mi("Find", Some("Ctrl+F"), true, false),
-            mi("Find Next", Some("F3"), false, false),
-            mi("Find Previous", Some("Shift+F3"), false, false),
+            mi("Undo", Some("Ctrl+Z"), false, false, Some('Z')),
+            mi("Cut", Some("Ctrl+X"), false, false, Some('X')),
+            mi("Copy", Some("Ctrl+C"), false, false, Some('C')),
+            mi("Paste", Some("Ctrl+V"), false, false, Some('V')),
+            mi("Select All", Some("Ctrl+A"), false, false, Some('A')),
+            mi("Copy Page Address", None, true, false, None),
+            mi("Find", Some("Ctrl+F"), true, false, None),
+            mi("Find Next", Some("F3"), false, false, None),
+            mi("Find Previous", Some("Shift+F3"), false, false, None),
         ],
     ),
     MenuItem::Submenu(
         "View",
+        Some('V'),
         &[
-            mi("Reload", Some("Ctrl+R"), false, false),
-            mi("Hard Reload", Some("Ctrl+Shift+R"), false, false),
-            mi("Stop", Some("Esc"), true, false),
-            mi("Home", Some("Alt+Home"), true, false),
-            mi("Bookmarks Bar", Some("Ctrl+Shift+B"), false, true),
-            mi("Status Bar", None, true, false),
-            mi("Light", None, false, false),
-            mi("Dark", None, false, false),
-            mi("System", None, false, false),
-            mi("Toggle Theme", None, true, false),
-            mi("Zoom In", Some("Ctrl++"), false, false),
-            mi("Zoom Out", Some("Ctrl+-"), false, false),
-            mi("Reset Zoom", Some("Ctrl+0"), true, false),
-            mi("Full Screen", Some("F11"), false, false),
-            mi("View Page Source", Some("Ctrl+U"), false, false),
+            mi("Reload", Some("Ctrl+R"), false, false, Some('R')),
+            mi("Hard Reload", Some("Ctrl+Shift+R"), false, false, None),
+            mi("Stop", Some("Esc"), true, false, Some('S')),
+            mi("Home", Some("Alt+Home"), true, false, None),
+            mi(
+                "Bookmarks Bar",
+                Some("Ctrl+Shift+B"),
+                false,
+                true,
+                Some('B'),
+            ),
+            mi("Status Bar", None, true, false, None),
+            mi("Light", None, false, false, None),
+            mi("Dark", None, false, false, None),
+            mi("System", None, false, false, None),
+            mi("Toggle Theme", None, true, false, None),
+            mi("Zoom In", Some("Ctrl++"), false, false, None),
+            mi("Zoom Out", Some("Ctrl+-"), false, false, None),
+            mi("Reset Zoom", Some("Ctrl+0"), true, false, None),
+            mi("Full Screen", Some("F11"), false, false, Some('F')),
+            mi("View Page Source", Some("Ctrl+U"), false, false, None),
         ],
     ),
     MenuItem::Submenu(
         "History",
+        Some('H'),
         &[
-            mi("Back", Some("Alt+Left"), false, false),
-            mi("Forward", Some("Alt+Right"), false, false),
-            mi("Reopen Closed Tab", Some("Ctrl+Shift+T"), true, false),
-            mi("Show All History", Some("Ctrl+H"), false, false),
-            mi("Clear Recent History", None, false, false),
-            mi("Clear History", None, true, false),
+            mi("Back", Some("Alt+Left"), false, false, None),
+            mi("Forward", Some("Alt+Right"), false, false, None),
+            mi(
+                "Reopen Closed Tab",
+                Some("Ctrl+Shift+T"),
+                true,
+                false,
+                Some('R'),
+            ),
+            mi("Show All History", Some("Ctrl+H"), false, false, Some('H')),
+            mi("Clear Recent History", None, false, false, None),
+            mi("Clear History", None, true, false, Some('C')),
         ],
     ),
     MenuItem::Submenu(
         "Bookmarks",
+        Some('B'),
         &[
-            mi("Add Bookmark", Some("Ctrl+D"), false, false),
-            mi("Use Current Page as Homepage", None, false, false),
-            mi("Show Bookmarks", Some("Ctrl+Shift+O"), false, false),
-            mi("Import Bookmarks", None, false, false),
-            mi("Export Bookmarks", None, true, false),
-            mi("Clear Bookmarks", None, true, false),
+            mi("Add Bookmark", Some("Ctrl+D"), false, false, Some('A')),
+            mi("Use Current Page as Homepage", None, false, false, None),
+            mi(
+                "Show Bookmarks",
+                Some("Ctrl+Shift+O"),
+                false,
+                false,
+                Some('B'),
+            ),
+            mi("Import Bookmarks", None, false, false, None),
+            mi("Export Bookmarks", None, true, false, None),
+            mi("Clear Bookmarks", None, true, false, None),
         ],
     ),
     MenuItem::Submenu(
         "Tools",
+        Some('T'),
         &[
-            mi("Settings", Some("Ctrl+,"), false, false),
-            mi("Downloads", Some("Ctrl+J"), false, false),
-            mi("Open Downloads Folder", None, true, false),
-            mi("Clear Browsing Data...", None, true, false),
-            mi("Toolbar Hints", None, true, false),
-            mi("Developer Tools", Some("F12"), false, false),
-            mi("Console", Some("Ctrl+I"), true, false),
-            mi("Reset Settings", None, false, false),
+            mi("Settings", Some("Ctrl+,"), false, false, None),
+            mi("Downloads", Some("Ctrl+J"), false, false, Some('D')),
+            mi("Open Downloads Folder", None, true, false, None),
+            mi("Clear Browsing Data...", None, true, false, None),
+            mi("Toolbar Hints", None, true, false, Some('H')),
+            mi("Developer Tools", Some("F12"), false, false, None),
+            mi("Console", Some("Ctrl+I"), true, false, None),
+            mi("Reset Settings", None, false, false, None),
         ],
     ),
     MenuItem::Submenu(
         "Help",
+        Some('L'),
         &[
-            mi("Keyboard Shortcuts", None, false, false),
-            mi("About", None, true, false),
+            mi("Keyboard Shortcuts", None, false, false, None),
+            mi("About", None, true, false, Some('A')),
         ],
     ),
 ];
@@ -12347,7 +12651,7 @@ mod ui_tests {
         );
         app.bookmarks.push(incognidium_chrome::Bookmark {
             title: "Example".to_string(),
-            url: "http://example.com".to_string(),
+            url: "about:blank".to_string(),
             created_at: 0,
             folder: None,
         });
@@ -12355,8 +12659,8 @@ mod ui_tests {
         assert_eq!(app.bookmark_menu_items.len(), 1);
         let dropdown = app.bookmark_dropdown_items();
         let found = dropdown.iter().any(|item| {
-            if let MenuItem::Item(label, _, _, _, Some(title)) = item {
-                *label == "http://example.com" && *title == "Example"
+            if let MenuItem::Item(label, _, _, _, Some(title), _) = item {
+                *label == "about:blank" && *title == "Example"
             } else {
                 false
             }
@@ -12377,20 +12681,20 @@ mod ui_tests {
         // The manager exposes items_mut only in test builds.
         app.downloads.items_mut().push(chrome_ui::Download {
             id: 1,
-            url: "http://example.com/file.txt".to_string(),
+            url: "https://example.test/file.txt".to_string(),
             filename: "file.txt".to_string(),
             path: std::path::PathBuf::from("/tmp/file.txt"),
             status: chrome_ui::DownloadStatus::Done,
             bytes_received: 0,
             total_bytes: None,
-            start_time: std::time::Instant::now(),
+            start_time: 0,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         app.refresh_download_menu_items();
         assert_eq!(app.download_menu_items.len(), 1);
         let dropdown = app.tools_dropdown_items();
         let found = dropdown.iter().any(|item| {
-            if let MenuItem::Item(label, _, _, _, Some(title)) = item {
+            if let MenuItem::Item(label, _, _, _, Some(title), _) = item {
                 *label == "about:downloads?show=0" && *title == "file.txt"
             } else {
                 false

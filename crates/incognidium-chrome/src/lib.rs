@@ -69,7 +69,8 @@ pub use bookmarks::{
 pub use bookmarks::{load_bookmarks, save_bookmarks};
 pub use history::{load_history, save_history};
 pub use persistence::{
-    load_user_data, save_user_data, Bookmark, HistoryEntry, Settings, StartupBehavior, UserData,
+    load_user_data, save_user_data, user_data_dir, Bookmark, HistoryEntry, Settings,
+    StartupBehavior, UserData,
 };
 pub use settings::{load_settings, reset_settings_to_defaults, save_settings};
 pub use theme::{Theme, ThemeName};

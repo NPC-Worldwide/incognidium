@@ -4,15 +4,17 @@
 //! `main.rs` can stay focused on event-loop plumbing.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
-use incognidium_chrome::{Bookmark, HistoryEntry, Theme};
+use incognidium_chrome::{user_data_dir, Bookmark, HistoryEntry, Theme};
 use incognidium_layout::FlatBox;
 use incognidium_net::fetch_bytes_with_referer;
+use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::{draw_rounded_rect, draw_rounded_rect_stroke, draw_toolbar_text, measure_toolbar_text};
@@ -22,6 +24,24 @@ fn rgb_f((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
 }
 fn split_rgba((r, g, b, a): (u8, u8, u8, u8)) -> ((u8, u8, u8), u8) {
     ((r, g, b), a)
+}
+
+fn system_time_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn elapsed_since(start: u64) -> Duration {
+    let start_time = SystemTime::UNIX_EPOCH + Duration::from_secs(start);
+    SystemTime::now()
+        .duration_since(start_time)
+        .unwrap_or(Duration::ZERO)
+}
+
+fn downloads_path() -> PathBuf {
+    user_data_dir().join("downloads.json")
 }
 
 /// Horizontal positions of the navigation toolbar buttons.
@@ -122,6 +142,7 @@ pub fn draw_toolbar_button(
     scale: f32,
     is_loading: bool,
     active_downloads: usize,
+    active_progress: (usize, Option<usize>, bool),
     theme: &Theme,
 ) {
     let sz = crate::BTN_SIZE * scale;
@@ -206,6 +227,22 @@ pub fn draw_toolbar_button(
                     scale,
                     theme,
                 );
+
+                // Thin circular progress ring around the icon.
+                let outer_r = 10.5 * scale;
+                let thickness = 2.0 * scale;
+                let (count, pct, _indeterminate) = active_progress;
+                let start_angle = -std::f32::consts::FRAC_PI_2;
+                let arc_path = if let Some(p) = pct {
+                    let sweep = 2.0 * std::f32::consts::PI * (p as f32 / 100.0);
+                    build_arc_path(cx, cy, outer_r, start_angle, start_angle + sweep)
+                } else {
+                    // Indeterminate / unknown total: show a static partial arc.
+                    let sweep = 2.0 * std::f32::consts::PI * 0.33;
+                    let offset = start_angle + (count as f32 * 0.15);
+                    build_arc_path(cx, cy, outer_r, offset, offset + sweep)
+                };
+                stroke_path(pixmap, &arc_path, theme.accent, thickness);
             }
         }
         ToolbarButton::Find => draw_find_icon(pixmap, cx, cy, s * 1.15, fg),
@@ -464,6 +501,23 @@ fn draw_badge(
         0xff,
         scale * 0.65,
     );
+}
+
+fn build_arc_path(cx: f32, cy: f32, r: f32, start: f32, end: f32) -> PathBuilder {
+    let steps = 32;
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start + (end - start) * t;
+        let px = cx + r * a.cos();
+        let py = cy + r * a.sin();
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb
 }
 
 fn stroke_path(pixmap: &mut Pixmap, pb: &PathBuilder, color: (u8, u8, u8), width: f32) {
@@ -799,7 +853,42 @@ pub fn draw_selection_highlight(
 // Downloads
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+/// Summarize active download progress for toolbar/menus.
+///
+/// Returns the number of active downloads, the average completion percentage
+/// across active downloads with known totals (None if no active download has
+/// a known total), and whether any active download has an indeterminate
+/// (unknown total) progress.
+pub fn download_progress_summary(items: &[Download]) -> (usize, Option<usize>, bool) {
+    let mut active = 0;
+    let mut total_pct = 0;
+    let mut with_total = 0;
+    let mut indeterminate = false;
+    for d in items {
+        if !matches!(
+            d.status,
+            DownloadStatus::Pending | DownloadStatus::InProgress
+        ) {
+            continue;
+        }
+        active += 1;
+        match d.total_bytes {
+            Some(total) if total > 0 => {
+                total_pct += (d.bytes_received * 100) / total;
+                with_total += 1;
+            }
+            _ => indeterminate = true,
+        }
+    }
+    let avg_pct = if with_total > 0 {
+        Some(total_pct / with_total)
+    } else {
+        None
+    };
+    (active, avg_pct, indeterminate)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     Pending,
     InProgress,
@@ -808,7 +897,7 @@ pub enum DownloadStatus {
     Cancelled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Download {
     pub id: u64,
     pub url: String,
@@ -817,7 +906,8 @@ pub struct Download {
     pub status: DownloadStatus,
     pub bytes_received: usize,
     pub total_bytes: Option<usize>,
-    pub start_time: Instant,
+    pub start_time: u64,
+    #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -846,6 +936,60 @@ impl DownloadManager {
         }
     }
 
+    /// Load previously saved downloads from disk. Active downloads that were
+    /// interrupted are marked as failed so the list stays accurate.
+    pub fn load() -> Self {
+        let mut mgr = Self::new();
+        let path = downloads_path();
+        if !path.exists() {
+            return mgr;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[downloads] Failed to read {}: {e}", path.display());
+                return mgr;
+            }
+        };
+        let mut items: Vec<Download> = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[downloads] Failed to parse {}: {e}", path.display());
+                return mgr;
+            }
+        };
+        let mut next_id = 1;
+        for d in &mut items {
+            if matches!(
+                d.status,
+                DownloadStatus::Pending | DownloadStatus::InProgress
+            ) {
+                d.status = DownloadStatus::Failed("Interrupted".to_string());
+            }
+            next_id = next_id.max(d.id + 1);
+        }
+        mgr.items = items;
+        mgr.next_id = next_id;
+        mgr
+    }
+
+    fn save_downloads(&self) {
+        let path = downloads_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = match serde_json::to_string_pretty(&self.items) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[downloads] Failed to serialize downloads: {e}");
+                return;
+            }
+        };
+        if let Err(e) = fs::write(&path, text) {
+            eprintln!("[downloads] Failed to save {}: {e}", path.display());
+        }
+    }
+
     pub fn items(&self) -> &[Download] {
         &self.items
     }
@@ -868,6 +1012,7 @@ impl DownloadManager {
     }
 
     pub fn clear_completed(&mut self) {
+        let before = self.items.len();
         let remaining: std::collections::HashSet<u64> = self
             .items
             .iter()
@@ -881,9 +1026,13 @@ impl DownloadManager {
             .collect();
         self.items.retain(|d| remaining.contains(&d.id));
         self.active_handles.retain(|(id, _)| remaining.contains(id));
+        if self.items.len() != before {
+            self.save_downloads();
+        }
     }
 
     pub fn clear_all(&mut self) {
+        let before = self.items.len();
         self.items.retain(|d| {
             !matches!(
                 d.status,
@@ -892,6 +1041,9 @@ impl DownloadManager {
         });
         let remaining: std::collections::HashSet<u64> = self.items.iter().map(|d| d.id).collect();
         self.active_handles.retain(|(id, _)| remaining.contains(id));
+        if self.items.len() != before {
+            self.save_downloads();
+        }
     }
 
     #[rustfmt::skip]
@@ -921,10 +1073,11 @@ impl DownloadManager {
             status: DownloadStatus::Pending,
             bytes_received: 0,
             total_bytes: None,
-            start_time: Instant::now(),
+            start_time: system_time_secs(),
             cancel: cancel.clone(),
         };
         self.items.push(item);
+        self.save_downloads();
 
         let pending = self.pending_updates.clone();
         let url = url.to_string();
@@ -965,11 +1118,13 @@ impl DownloadManager {
         id
     }
 
-    pub fn drain_updates(&mut self) -> Vec<(String, DownloadStatus)> {
+    pub fn drain_updates(&mut self) -> (Vec<(String, DownloadStatus)>, bool) {
         let mut updates = self.pending_updates.lock().unwrap();
         let mut completed = Vec::new();
-        if updates.is_empty() {
-            return completed;
+        let changed = !updates.is_empty();
+        let mut terminal = false;
+        if !changed {
+            return (completed, false);
         }
         for update in updates.drain(..) {
             match update {
@@ -986,6 +1141,7 @@ impl DownloadManager {
                     if let Some(d) = self.items.iter_mut().find(|d| d.id == id) {
                         d.status = DownloadStatus::Done;
                         completed.push((d.filename.clone(), DownloadStatus::Done));
+                        terminal = true;
                     }
                 }
                 DownloadUpdate::Failed(id, err) => {
@@ -993,18 +1149,23 @@ impl DownloadManager {
                         let status = DownloadStatus::Failed(err);
                         d.status = status.clone();
                         completed.push((d.filename.clone(), status));
+                        terminal = true;
                     }
                 }
                 DownloadUpdate::Cancelled(id) => {
                     if let Some(d) = self.items.iter_mut().find(|d| d.id == id) {
                         if !matches!(d.status, DownloadStatus::Done | DownloadStatus::Cancelled) {
                             d.status = DownloadStatus::Cancelled;
+                            terminal = true;
                         }
                     }
                 }
             }
         }
-        completed
+        if terminal {
+            self.save_downloads();
+        }
+        (completed, changed)
     }
 
     pub fn cancel(&mut self, id: u64) -> bool {
@@ -1021,6 +1182,7 @@ impl DownloadManager {
                     .lock()
                     .unwrap()
                     .push(DownloadUpdate::Cancelled(id));
+                self.save_downloads();
                 return true;
             }
         }
@@ -1088,9 +1250,10 @@ impl DownloadManager {
         self.items[idx].status = DownloadStatus::Pending;
         self.items[idx].bytes_received = 0;
         self.items[idx].total_bytes = None;
-        self.items[idx].start_time = Instant::now();
+        self.items[idx].start_time = system_time_secs();
         self.items[idx].cancel = cancel;
         self.active_handles.push((new_id, handle));
+        self.save_downloads();
         true
     }
 
@@ -1098,7 +1261,11 @@ impl DownloadManager {
         let before = self.items.len();
         self.items.retain(|d| d.id != id);
         self.active_handles.retain(|(hid, _)| *hid != id);
-        self.items.len() != before
+        let removed = self.items.len() != before;
+        if removed {
+            self.save_downloads();
+        }
+        removed
     }
 }
 
@@ -1262,6 +1429,23 @@ pub fn build_downloads_page(items: &[Download], theme: &Theme) -> String {
     } else {
         String::new()
     };
+    let (active_count, avg_pct, _indeterminate) = download_progress_summary(items);
+    let overall_progress_html = if active_count > 0 {
+        let pct = avg_pct.unwrap_or(0);
+        let label = if let Some(p) = avg_pct {
+            format!("{}%", p)
+        } else {
+            "Downloading...".to_string()
+        };
+        format!(
+            r#"<div class="downloads-overall"><div class="overall-label">Downloading {active_count} files — {label}</div><div class="overall-track"><div class="overall-bar" style="width: {pct}%;"></div></div></div>"#,
+            active_count = active_count,
+            label = label,
+            pct = pct
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -1305,10 +1489,18 @@ li.download:last-child {{ border-bottom: none; }}
 .clear-btn:hover {{ background: var(--border); }}
 .download-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
 .download-search::placeholder {{ color: var(--muted); }}
+.search-wrap {{ display: flex; gap: 8px; align-items: center; margin: 12px 0 16px; }}
+.search-wrap .download-search {{ flex: 1; margin: 0; }}
+.search-clear {{ flex: none; padding: 4px 10px; font-size: 16px; line-height: 1; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.search-clear:hover {{ background: var(--border); }}
 .download-filters {{ display: flex; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap; }}
 .filter-btn {{ display: inline-block; padding: 4px 10px; font-size: 13px; border-radius: 12px; text-decoration: none; border: 1px solid var(--border); background: var(--container); color: var(--fg); }}
 .filter-btn:hover {{ background: var(--border); }}
 .filter-btn.active {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
+.downloads-overall {{ margin: 4px 0 12px; }}
+.overall-label {{ font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
+.overall-track {{ height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }}
+.overall-bar {{ height: 100%; background: var(--accent); border-radius: 3px; transition: width 0.25s; }}
 </style>
 </head>
 <body>
@@ -1321,7 +1513,8 @@ li.download:last-child {{ border-bottom: none; }}
 <a class="clear-btn" href="about:downloads?clear=1" onclick="return confirm('Are you sure you want to clear completed downloads?')">Clear completed</a>
 <a class="clear-btn" href="about:downloads?clear=all" onclick="return confirm('Are you sure you want to clear all downloads?')">Clear all</a>
 </div>
-<input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" />
+{}
+<div class="search-wrap"><input class="download-search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" /><button type="button" class="search-clear" aria-label="Clear filter">&times;</button></div>
 <div class="download-filters"><a class="filter-btn active" href='#' data-filter="all">All</a><a class="filter-btn" href='#' data-filter="active">Active</a><a class="filter-btn" href='#' data-filter="completed">Completed</a><a class="filter-btn" href='#' data-filter="failed">Failed</a></div>
 <p class="download-no-results" id="download-no-results">No downloads match your filter.</p>
 </div>
@@ -1357,6 +1550,8 @@ li.download:last-child {{ border-bottom: none; }}
     if (noResults) noResults.style.display = (query || currentFilter !== 'all') && !anyVisible ? 'block' : 'none';
   }}
   if (input) input.addEventListener('input', applyFilter);
+  var clearBtn = document.querySelector('.search-clear');
+  if (clearBtn) clearBtn.addEventListener('click', function() {{ if (input) {{ input.value = ''; applyFilter(); input.focus(); }} }});
   buttons.forEach(function(btn) {{
     btn.addEventListener('click', function(e) {{
       e.preventDefault();
@@ -1368,7 +1563,7 @@ li.download:last-child {{ border-bottom: none; }}
 </script>
 </body>
 </html>"#,
-        theme_css, count, clearable_count_html, retry_failed_html, rows,
+        theme_css, count, clearable_count_html, retry_failed_html, overall_progress_html, rows,
     )
 }
 
@@ -1449,6 +1644,12 @@ h1 {{ font-size: 28px; margin-bottom: 8px; color: var(--fg); }}
 <form method="GET" action="about:clear-data">
 <input type="hidden" name="go" value="1">
 <div class="form-row">
+  <input type="checkbox" id="select-all">
+  <label for="select-all">
+    <span class="row-title">Select all</span>
+  </label>
+</div>
+<div class="form-row">
   <input type="checkbox" id="history" name="history" value="1">
   <label for="history">
     <span class="row-title">Browsing history ({history_count} items)</span>
@@ -1484,6 +1685,21 @@ h1 {{ font-size: 28px; margin-bottom: 8px; color: var(--fg); }}
 <p class="warning">Deleted data cannot be recovered.</p>
 </form>
 </div>
+<script>
+(function(){{
+  var selectAll = document.getElementById('select-all');
+  var boxes = document.querySelectorAll('input[type="checkbox"]:not(#select-all)');
+  if (!selectAll) return;
+  selectAll.addEventListener('change', function() {{
+    boxes.forEach(function(box) {{ box.checked = selectAll.checked; }});
+  }});
+  boxes.forEach(function(box) {{
+    box.addEventListener('change', function() {{
+      selectAll.checked = Array.prototype.every.call(boxes, function(b) {{ return b.checked; }});
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>"#,
         theme_css = theme_css,
@@ -1582,7 +1798,7 @@ fn download_speed_line(d: &Download) -> String {
     ) {
         return String::new();
     }
-    let elapsed = d.start_time.elapsed().as_secs_f64();
+    let elapsed = elapsed_since(d.start_time).as_secs_f64();
     if elapsed < 0.1 || d.bytes_received == 0 {
         return String::new();
     }
@@ -1672,8 +1888,8 @@ fn fmt_bytes_f(n: f64) -> String {
     }
 }
 
-fn format_elapsed(start: Instant) -> String {
-    let elapsed = start.elapsed();
+fn format_elapsed(start: u64) -> String {
+    let elapsed = elapsed_since(start);
     let secs = elapsed.as_secs();
     let minutes = secs / 60;
     let hours = minutes / 60;
@@ -1820,7 +2036,7 @@ mod tests {
                 status: DownloadStatus::Done,
                 bytes_received: 1024 * 1024 * 5,
                 total_bytes: Some(1024 * 1024 * 5),
-                start_time: std::time::Instant::now(),
+                start_time: system_time_secs(),
                 cancel: Arc::new(AtomicBool::new(false)),
             },
             Download {
@@ -1831,7 +2047,7 @@ mod tests {
                 status: DownloadStatus::InProgress,
                 bytes_received: 1024 * 1024 * 50,
                 total_bytes: Some(1024 * 1024 * 100),
-                start_time: std::time::Instant::now(),
+                start_time: system_time_secs(),
                 cancel: Arc::new(AtomicBool::new(false)),
             },
             Download {
@@ -1842,7 +2058,7 @@ mod tests {
                 status: DownloadStatus::Failed("404".to_string()),
                 bytes_received: 0,
                 total_bytes: None,
-                start_time: std::time::Instant::now(),
+                start_time: system_time_secs(),
                 cancel: Arc::new(AtomicBool::new(false)),
             },
             Download {
@@ -1853,7 +2069,7 @@ mod tests {
                 status: DownloadStatus::Cancelled,
                 bytes_received: 1024 * 1024,
                 total_bytes: None,
-                start_time: std::time::Instant::now(),
+                start_time: system_time_secs(),
                 cancel: Arc::new(AtomicBool::new(false)),
             },
         ];

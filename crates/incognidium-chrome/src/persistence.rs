@@ -126,6 +126,11 @@ fn config_dir() -> PathBuf {
         .join(".config/incognidium")
 }
 
+/// Expose the user data directory so other crates can store additional files.
+pub fn user_data_dir() -> PathBuf {
+    config_dir()
+}
+
 pub fn load_user_data() -> io::Result<UserData> {
     let path = config_dir().join("userdata.json");
     if !path.exists() {
