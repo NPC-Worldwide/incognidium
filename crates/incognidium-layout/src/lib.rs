@@ -15727,6 +15727,20 @@ fn layout_text_pre_wrap(
     layout_box.height = layout_box.content_height;
 }
 
+/// Scale `size` so the fallback glyph is sized against the primary font's
+/// em-square. Browsers normalize fallback fonts to the primary em-square,
+/// otherwise symbols from fonts with different units-per-em (e.g. Noto
+/// Sans Symbols vs. DejaVu/Roboto) render too small or too large.
+fn fallback_font_size(primary: &fontdue::Font, fallback: &fontdue::Font, size: f32) -> f32 {
+    let primary_upe = primary.units_per_em();
+    let fallback_upe = fallback.units_per_em();
+    if primary_upe > 0.0 && fallback_upe > 0.0 && (primary_upe - fallback_upe).abs() > 0.5 {
+        size * (primary_upe / fallback_upe)
+    } else {
+        size
+    }
+}
+
 /// Measure the rendered width of a single line of text (no tabs or line breaks)
 /// at `font_size` using fontdue. Falls back to a rough approximation if no TTF
 /// is installed.
@@ -15778,7 +15792,7 @@ fn measure_text_line_width(
     );
     let italic = style.font_style == incognidium_style::FontStyle::Italic;
     let family = style.font_family;
-    if get_layout_font(style, bold, italic).is_some() {
+    if let Some(primary_font) = get_layout_font(style, bold, italic) {
         let mut w = 0.0_f32;
         let mut prev = None;
         let mut arabic_run = String::new();
@@ -15792,11 +15806,16 @@ fn measure_text_line_width(
                     .unwrap_or_else(|| {
                         get_layout_font(style, bold, italic).expect("checked above")
                     });
+                let effective_size = if std::ptr::eq(font, primary_font) {
+                    font_size
+                } else {
+                    fallback_font_size(primary_font, font, font_size)
+                };
                 for ch in shaped {
                     if let Some(p) = *prev_glyph {
-                        *acc += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                        *acc += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
                     }
-                    *acc += font.metrics(ch, font_size).advance_width + letter_spacing;
+                    *acc += font.metrics(ch, effective_size).advance_width + letter_spacing;
                     *prev_glyph = Some(ch);
                 }
             } else {
@@ -15805,10 +15824,15 @@ fn measure_text_line_width(
                         .unwrap_or_else(|| {
                             get_layout_font(style, bold, italic).expect("checked above")
                         });
+                    let effective_size = if std::ptr::eq(font, primary_font) {
+                        font_size
+                    } else {
+                        fallback_font_size(primary_font, font, font_size)
+                    };
                     if let Some(p) = *prev_glyph {
-                        *acc += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                        *acc += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
                     }
-                    *acc += font.metrics(ch, font_size).advance_width + letter_spacing;
+                    *acc += font.metrics(ch, effective_size).advance_width + letter_spacing;
                     *prev_glyph = Some(ch);
                 }
             }
@@ -15823,10 +15847,15 @@ fn measure_text_line_width(
             flush_arabic(&mut arabic_run, &mut prev, &mut w);
             let font = get_layout_font_for_char(style, ch, bold, italic, family)
                 .unwrap_or_else(|| get_layout_font(style, bold, italic).expect("checked above"));
+            let effective_size = if std::ptr::eq(font, primary_font) {
+                font_size
+            } else {
+                fallback_font_size(primary_font, font, font_size)
+            };
             if let Some(p) = prev {
-                w += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                w += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
             }
-            w += font.metrics(ch, font_size).advance_width + letter_spacing;
+            w += font.metrics(ch, effective_size).advance_width + letter_spacing;
             prev = Some(ch);
         }
         flush_arabic(&mut arabic_run, &mut prev, &mut w);

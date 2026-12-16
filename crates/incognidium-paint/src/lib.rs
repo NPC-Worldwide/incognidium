@@ -7566,6 +7566,20 @@ fn tint_image(img: &ImageData, tint: incognidium_style::CssColor) -> ImageData {
     }
 }
 
+/// Scale `size` so the fallback glyph is sized against the primary font's
+/// em-square. Browsers normalize fallback fonts to the primary em-square,
+/// otherwise symbols from fonts with different units-per-em (e.g. Noto
+/// Sans Symbols vs. DejaVu/Roboto) render too small or too large.
+fn fallback_font_size(primary: &FontdueFont, fallback: &FontdueFont, size: f32) -> f32 {
+    let primary_upe = primary.units_per_em();
+    let fallback_upe = fallback.units_per_em();
+    if primary_upe > 0.0 && fallback_upe > 0.0 && (primary_upe - fallback_upe).abs() > 0.5 {
+        size * (primary_upe / fallback_upe)
+    } else {
+        size
+    }
+}
+
 /// TTF text rendering with anti-aliased glyphs via fontdue.
 #[allow(clippy::too_many_arguments)]
 fn draw_text_ttf(
@@ -7613,6 +7627,13 @@ fn draw_text_ttf(
             }
         }
         pick_font_for_char(style, c, bold, italic, style.font_family)
+    };
+    let char_size = |cfont: &FontdueFont, requested: f32| -> f32 {
+        if std::ptr::eq(cfont, font) {
+            requested
+        } else {
+            fallback_font_size(font, cfont, requested)
+        }
     };
     let line_height = style.effective_line_height();
     let color = style.color;
@@ -7702,10 +7723,11 @@ fn draw_text_ttf(
                 for word in words.iter() {
                     for ch in word.chars() {
                         let cfont = pick_char(ch);
+                        let eff_size = char_size(cfont, font_size);
                         if let Some(p) = prev {
-                            measure_x += font_due_kern(cfont, p, ch, font_size);
+                            measure_x += font_due_kern(cfont, p, ch, eff_size);
                         }
-                        measure_x += font_due_advance(cfont, ch, font_size) + letter_spacing;
+                        measure_x += font_due_advance(cfont, ch, eff_size) + letter_spacing;
                         prev = Some(ch);
                     }
                     if letter_spacing > 0.0 && !word.is_empty() {
@@ -7736,8 +7758,9 @@ fn draw_text_ttf(
             let shaped = shape_arabic_word_visual(word);
             let width = if let Some(ref s) = shaped {
                 let arabic_font = arabic_fallback_font(bold).unwrap_or(font);
+                let arabic_size = char_size(arabic_font, font_size);
                 s.iter()
-                    .map(|c| font_due_advance(arabic_font, *c, font_size) + letter_spacing)
+                    .map(|c| font_due_advance(arabic_font, *c, arabic_size) + letter_spacing)
                     .sum::<f32>()
                     - if !s.is_empty() { letter_spacing } else { 0.0 }
             } else if should_combine && !combine_digits_only {
@@ -7746,7 +7769,8 @@ fn draw_text_ttf(
                 word.chars()
                     .map(|c| {
                         let cfont = pick_char(c);
-                        font_due_advance(cfont, c, font_size) + letter_spacing
+                        let eff_size = char_size(cfont, font_size);
+                        font_due_advance(cfont, c, eff_size) + letter_spacing
                     })
                     .sum::<f32>()
                     - if word.chars().count() > 0 {
@@ -7796,9 +7820,10 @@ fn draw_text_ttf(
 
             if let Some(ref shaped) = shaped {
                 let arabic_font = arabic_fallback_font(bold).unwrap_or(font);
+                let arabic_size = char_size(arabic_font, font_size);
                 for ch in shaped.iter() {
-                    let glyph_ascent = font_due_ascent(arabic_font, font_size);
-                    let glyph_width = font_due_advance(arabic_font, *ch, font_size);
+                    let glyph_ascent = font_due_ascent(arabic_font, arabic_size);
+                    let glyph_width = font_due_advance(arabic_font, *ch, arabic_size);
                     let glyph_right_edge = glyph_x + glyph_width;
                     *visual_right = visual_right.max(glyph_right_edge);
 
@@ -7825,7 +7850,7 @@ fn draw_text_ttf(
                         pixmap,
                         arabic_font,
                         *ch,
-                        font_size,
+                        arabic_size,
                         glyph_x,
                         cursor_y + glyph_ascent,
                         color.r,
@@ -7909,13 +7934,14 @@ fn draw_text_ttf(
                 };
 
                 let char_font = pick_char(render_char);
-                let glyph_ascent = font_due_ascent(char_font, glyph_font_size);
+                let eff_glyph_size = char_size(char_font, glyph_font_size);
+                let glyph_ascent = font_due_ascent(char_font, eff_glyph_size);
 
                 if let Some(prev) = prev_char {
-                    glyph_x += font_due_kern(char_font, prev, render_char, glyph_font_size);
+                    glyph_x += font_due_kern(char_font, prev, render_char, eff_glyph_size);
                 }
 
-                let glyph_metrics = char_font.metrics(render_char, glyph_font_size);
+                let glyph_metrics = char_font.metrics(render_char, eff_glyph_size);
                 let glyph_width = glyph_metrics.advance_width;
                 let glyph_right_edge =
                     glyph_x + glyph_metrics.bounds.xmin + glyph_metrics.width as f32;
@@ -8004,7 +8030,7 @@ fn draw_text_ttf(
                                     pixmap,
                                     char_font,
                                     render_char,
-                                    glyph_font_size,
+                                    eff_glyph_size,
                                     sample_x,
                                     sample_y,
                                     shadow_color.r,
@@ -8022,7 +8048,7 @@ fn draw_text_ttf(
                             pixmap,
                             char_font,
                             render_char,
-                            glyph_font_size,
+                            eff_glyph_size,
                             shadow_x,
                             shadow_y,
                             shadow_color.r,
@@ -8047,7 +8073,7 @@ fn draw_text_ttf(
                                 a: 255,
                             });
                     let stroke_scale_factor = 1.0 + (stroke_width / font_size);
-                    let stroke_font_size = font_size * stroke_scale_factor;
+                    let stroke_font_size = eff_glyph_size * stroke_scale_factor;
                     let scale_diff = font_size * (stroke_scale_factor - 1.0);
                     let center_offset_x = -scale_diff * 0.3;
                     let center_offset_y = -scale_diff * 0.5;
@@ -8073,7 +8099,7 @@ fn draw_text_ttf(
                     pixmap,
                     char_font,
                     render_char,
-                    glyph_font_size,
+                    eff_glyph_size,
                     glyph_x,
                     cursor_y + glyph_ascent,
                     color.r,

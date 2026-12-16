@@ -26,7 +26,21 @@ steps:
   - name: render_and_review
     engine: python
     code: |
-      import datetime, json, os, shutil, shlex, subprocess, threading, urllib.parse
+      import datetime, json, os, shutil, subprocess, threading, urllib.parse
+
+      def find_firefox():
+          path = shutil.which("firefox")
+          if path:
+              return path
+          for candidate in (
+              "/Applications/Firefox.app/Contents/MacOS/firefox",
+              "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+              "/usr/bin/firefox",
+              "/usr/local/bin/firefox",
+          ):
+              if os.path.exists(candidate):
+                  return candidate
+          return None
       from http.server import SimpleHTTPRequestHandler, HTTPServer
       from PIL import Image
 
@@ -98,6 +112,8 @@ steps:
           if server_thread:
               server_thread.join(timeout=2)
 
+      profile_cleaned = False
+      profile = None
       try:
           if do_build:
               log("build: cargo build --release --bin render_to_png")
@@ -111,7 +127,7 @@ steps:
           else:
               log("build: skipped (using existing render_to_png binary)")
 
-          inc_png = f"{log_dir}/{name}_incognidium.png"
+          inc_png = f"{log_dir}/{safe_name}_incognidium.png"
           log(f"incognidium: {url} -> {inc_png}")
           r = subprocess.run([cargo, "run", "--release", "--bin", "render_to_png", url, inc_png, "--viewport-width", str(viewport_width), "--max-height", str(viewport_height)], cwd=repo, capture_output=True, text=True, timeout=render_timeout)
           log(f"incognidium: rc={r.returncode} stderr={r.stderr[-200:]}")
@@ -121,8 +137,8 @@ steps:
               context['output'] = output
               raise SystemExit(1)
 
-          ff_png = f"{log_dir}/{name}_firefox.png"
-          profile = f"/tmp/ff_profile_{name}_{os.getpid()}"
+          ff_png = f"{log_dir}/{safe_name}_firefox.png"
+          profile = f"/tmp/ff_profile_{safe_name}_{os.getpid()}"
           shutil.rmtree(profile, ignore_errors=True)
           os.makedirs(profile, exist_ok=True)
           env = os.environ.copy()
@@ -131,19 +147,26 @@ steps:
           env["WAYLAND_DISPLAY"] = ""
           env["DISPLAY"] = ""
           log(f"firefox: {url} -> {ff_png}")
+          firefox_bin = find_firefox()
+          if not firefox_bin:
+              output = "Firefox executable not found"
+              print(output)
+              context['output'] = output
+              raise SystemExit(1)
+          log(f"firefox binary: {firefox_bin}")
           ff_width = viewport_width
           ff_height = viewport_height
-          cmd = (
-              'trap "rm -rf ' + shlex.quote(profile) + '" EXIT\n'
-              'rm -f ' + shlex.quote(ff_png) + '\n'
-              'timeout 90 firefox --headless --screenshot ' + shlex.quote(ff_png) +
-              ' --window-size=' + str(ff_width) + ',' + str(ff_height) +
-              ' --profile ' + shlex.quote(profile) +
-              ' --no-remote ' + shlex.quote(url) + '\n'
-              'echo "rc=$?"'
-          )
-          r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120, env=env, start_new_session=True)
-          log(f"firefox: rc={r.returncode}")
+          ff_cmd = [
+              firefox_bin,
+              "--headless",
+              "--screenshot", ff_png,
+              f"--window-size={ff_width},{ff_height}",
+              "--profile", profile,
+              "--no-remote",
+              url,
+          ]
+          r = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=90, env=env)
+          log(f"firefox: rc={r.returncode} stderr={r.stderr[-200:]}")
           if not os.path.exists(ff_png):
               output = "Firefox PNG missing"
               print(output)
@@ -157,7 +180,9 @@ steps:
           # return a 502; a smaller image still shows layout and font differences
           # without overwhelming the model context.
           def resize_for_review(path, max_dim=1024):
-              try:
+              profile_cleaned = False
+      profile = None
+      try:
                   with Image.open(path) as img:
                       w, h = img.size
                       if w <= max_dim and h <= max_dim:
@@ -191,7 +216,9 @@ steps:
           """
 
           log(f"calling LLM for visual review: model={model} provider={provider} api_url={api_url}")
-          try:
+          profile_cleaned = False
+      profile = None
+      try:
               response = get_llm_response(
                   prompt,
                   model=model,
@@ -225,3 +252,6 @@ steps:
           log(f"review:\n{review_text}")
       finally:
           cleanup_server()
+          if profile and not profile_cleaned:
+              shutil.rmtree(profile, ignore_errors=True)
+              profile_cleaned = True
