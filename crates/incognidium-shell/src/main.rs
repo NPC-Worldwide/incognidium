@@ -12679,6 +12679,7 @@ mod ui_tests {
         );
         // Simulate a completed download by injecting directly into the manager.
         // The manager exposes items_mut only in test builds.
+        app.downloads.items_mut().clear();
         app.downloads.items_mut().push(chrome_ui::Download {
             id: 1,
             url: "https://example.test/file.txt".to_string(),
