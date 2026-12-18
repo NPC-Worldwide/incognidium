@@ -338,72 +338,62 @@ fn get_fonts() -> Option<&'static LoadedFonts> {
     FONTS.get_or_init(load_fonts).as_ref()
 }
 
-fn named_fonts() -> &'static HashMap<String, LoadedFonts> {
-    static NAMED: OnceLock<HashMap<String, LoadedFonts>> = OnceLock::new();
-    NAMED.get_or_init(load_named_fonts)
-}
+static NAMED_FONTS: OnceLock<std::sync::Mutex<HashMap<String, &'static LoadedFonts>>> =
+    OnceLock::new();
 
-/// Load named system font families (e.g. Helvetica, Arial) so that text is
-/// painted with the same face layout measured it with.
-fn load_named_fonts() -> HashMap<String, LoadedFonts> {
-    let mut map = HashMap::new();
-    for name in [
-        "Helvetica",
-        "Arial",
-        "Verdana",
-        "Geneva",
-        "Tahoma",
-        "Trebuchet MS",
-        "Times New Roman",
-        "Georgia",
-        "Courier New",
-        "Courier",
-        "Impact",
-        "Roboto",
-    ] {
-        let Some(paths) = incognidium_style::system_font_paths(name) else {
-            continue;
-        };
-        let regular_data = match std::fs::read(&paths.regular) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let regular =
-            match FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-        let load_variant = |path: &str| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|d| FontdueFont::from_bytes(d, fontdue::FontSettings::default()).ok())
-                .unwrap_or_else(|| {
-                    FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
-                        .expect("regular face already parsed")
-                })
-        };
-        let bold = load_variant(&paths.bold);
-        let italic = load_variant(&paths.italic);
-        let bold_italic = load_variant(&paths.bold_italic);
-        map.insert(
-            name.to_lowercase(),
-            LoadedFonts {
-                regular,
-                bold,
-                italic,
-                bold_italic,
-                serif_regular: None,
-                serif_bold: None,
-                serif_italic: None,
-                serif_bold_italic: None,
-                mono_regular: None,
-                mono_bold: None,
-                mono_italic: None,
-                mono_bold_italic: None,
-            },
-        );
+/// Load a single named system font family on first use. Named fonts are only
+/// needed when an element's `font-family` stack explicitly lists that name,
+/// so loading all of them eagerly on every paint is wasteful.
+fn get_named_font(name: &str) -> Option<&'static LoadedFonts> {
+    let normalized = name.to_lowercase();
+    let map = NAMED_FONTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        if let Ok(m) = map.lock() {
+            if let Some(fonts) = m.get(&normalized) {
+                return Some(fonts);
+            }
+        }
     }
-    map
+    let Some(paths) = incognidium_style::system_font_paths(name) else {
+        return None;
+    };
+    let regular_data = match std::fs::read(&paths.regular) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let regular =
+        match FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+    let load_variant = |path: &str| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| FontdueFont::from_bytes(d, fontdue::FontSettings::default()).ok())
+            .unwrap_or_else(|| {
+                FontdueFont::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
+                    .expect("regular face already parsed")
+            })
+    };
+    let fonts = Box::new(LoadedFonts {
+        regular,
+        bold: load_variant(&paths.bold),
+        italic: load_variant(&paths.italic),
+        bold_italic: load_variant(&paths.bold_italic),
+        serif_regular: None,
+        serif_bold: None,
+        serif_italic: None,
+        serif_bold_italic: None,
+        mono_regular: None,
+        mono_bold: None,
+        mono_italic: None,
+        mono_bold_italic: None,
+    });
+    let leaked: &'static LoadedFonts = Box::leak(fonts);
+    if let Ok(mut m) = map.lock() {
+        m.insert(normalized, leaked);
+    }
+    Some(leaked)
 }
 
 fn cjk_fonts() -> &'static (Option<FontdueFont>, Option<FontdueFont>) {
@@ -438,12 +428,10 @@ fn pick_font(
     italic: bool,
     family: FontFamily,
 ) -> &'static FontdueFont {
-    let named = named_fonts();
     if let Some(named_fonts) = style
         .system_font_families
         .iter()
-        .map(|name| name.to_lowercase())
-        .find_map(|name| named.get(&name))
+        .find_map(|name| get_named_font(name))
     {
         return match (bold, italic) {
             (true, true) => &named_fonts.bold_italic,
@@ -565,10 +553,10 @@ fn pick_font_for_char(
     // Walk the declared font-family stack and use the first named face that
     // actually contains this character. This matches browser fallback behavior
     // for stacks like `Roboto, sans-serif` where the first face may lack a
-    // symbol such as U+2261 but the generic system font covers it.
-    let named = named_fonts();
+    // symbol such as U+2261 but the generic system font covers it.  Each named
+    // family is loaded lazily the first time it appears in a stack.
     for name in style.system_font_families.iter() {
-        if let Some(named_fonts) = named.get(&name.to_lowercase()) {
+        if let Some(named_fonts) = get_named_font(name) {
             let font = match (bold, italic) {
                 (true, true) => &named_fonts.bold_italic,
                 (true, false) => &named_fonts.bold,
@@ -7578,6 +7566,20 @@ fn tint_image(img: &ImageData, tint: incognidium_style::CssColor) -> ImageData {
     }
 }
 
+/// Scale `size` so the fallback glyph is sized against the primary font's
+/// em-square. Browsers normalize fallback fonts to the primary em-square,
+/// otherwise symbols from fonts with different units-per-em (e.g. Noto
+/// Sans Symbols vs. DejaVu/Roboto) render too small or too large.
+fn fallback_font_size(primary: &FontdueFont, fallback: &FontdueFont, size: f32) -> f32 {
+    let primary_upe = primary.units_per_em();
+    let fallback_upe = fallback.units_per_em();
+    if primary_upe > 0.0 && fallback_upe > 0.0 && (primary_upe - fallback_upe).abs() > 0.5 {
+        size * (primary_upe / fallback_upe)
+    } else {
+        size
+    }
+}
+
 /// TTF text rendering with anti-aliased glyphs via fontdue.
 #[allow(clippy::too_many_arguments)]
 fn draw_text_ttf(
@@ -7625,6 +7627,13 @@ fn draw_text_ttf(
             }
         }
         pick_font_for_char(style, c, bold, italic, style.font_family)
+    };
+    let char_size = |cfont: &FontdueFont, requested: f32| -> f32 {
+        if std::ptr::eq(cfont, font) {
+            requested
+        } else {
+            fallback_font_size(font, cfont, requested)
+        }
     };
     let line_height = style.effective_line_height();
     let color = style.color;
@@ -7714,10 +7723,11 @@ fn draw_text_ttf(
                 for word in words.iter() {
                     for ch in word.chars() {
                         let cfont = pick_char(ch);
+                        let eff_size = char_size(cfont, font_size);
                         if let Some(p) = prev {
-                            measure_x += font_due_kern(cfont, p, ch, font_size);
+                            measure_x += font_due_kern(cfont, p, ch, eff_size);
                         }
-                        measure_x += font_due_advance(cfont, ch, font_size) + letter_spacing;
+                        measure_x += font_due_advance(cfont, ch, eff_size) + letter_spacing;
                         prev = Some(ch);
                     }
                     if letter_spacing > 0.0 && !word.is_empty() {
@@ -7748,8 +7758,9 @@ fn draw_text_ttf(
             let shaped = shape_arabic_word_visual(word);
             let width = if let Some(ref s) = shaped {
                 let arabic_font = arabic_fallback_font(bold).unwrap_or(font);
+                let arabic_size = char_size(arabic_font, font_size);
                 s.iter()
-                    .map(|c| font_due_advance(arabic_font, *c, font_size) + letter_spacing)
+                    .map(|c| font_due_advance(arabic_font, *c, arabic_size) + letter_spacing)
                     .sum::<f32>()
                     - if !s.is_empty() { letter_spacing } else { 0.0 }
             } else if should_combine && !combine_digits_only {
@@ -7758,7 +7769,8 @@ fn draw_text_ttf(
                 word.chars()
                     .map(|c| {
                         let cfont = pick_char(c);
-                        font_due_advance(cfont, c, font_size) + letter_spacing
+                        let eff_size = char_size(cfont, font_size);
+                        font_due_advance(cfont, c, eff_size) + letter_spacing
                     })
                     .sum::<f32>()
                     - if word.chars().count() > 0 {
@@ -7808,9 +7820,10 @@ fn draw_text_ttf(
 
             if let Some(ref shaped) = shaped {
                 let arabic_font = arabic_fallback_font(bold).unwrap_or(font);
+                let arabic_size = char_size(arabic_font, font_size);
                 for ch in shaped.iter() {
-                    let glyph_ascent = font_due_ascent(arabic_font, font_size);
-                    let glyph_width = font_due_advance(arabic_font, *ch, font_size);
+                    let glyph_ascent = font_due_ascent(arabic_font, arabic_size);
+                    let glyph_width = font_due_advance(arabic_font, *ch, arabic_size);
                     let glyph_right_edge = glyph_x + glyph_width;
                     *visual_right = visual_right.max(glyph_right_edge);
 
@@ -7837,7 +7850,7 @@ fn draw_text_ttf(
                         pixmap,
                         arabic_font,
                         *ch,
-                        font_size,
+                        arabic_size,
                         glyph_x,
                         cursor_y + glyph_ascent,
                         color.r,
@@ -7921,13 +7934,14 @@ fn draw_text_ttf(
                 };
 
                 let char_font = pick_char(render_char);
-                let glyph_ascent = font_due_ascent(char_font, glyph_font_size);
+                let eff_glyph_size = char_size(char_font, glyph_font_size);
+                let glyph_ascent = font_due_ascent(char_font, eff_glyph_size);
 
                 if let Some(prev) = prev_char {
-                    glyph_x += font_due_kern(char_font, prev, render_char, glyph_font_size);
+                    glyph_x += font_due_kern(char_font, prev, render_char, eff_glyph_size);
                 }
 
-                let glyph_metrics = char_font.metrics(render_char, glyph_font_size);
+                let glyph_metrics = char_font.metrics(render_char, eff_glyph_size);
                 let glyph_width = glyph_metrics.advance_width;
                 let glyph_right_edge =
                     glyph_x + glyph_metrics.bounds.xmin + glyph_metrics.width as f32;
@@ -8016,7 +8030,7 @@ fn draw_text_ttf(
                                     pixmap,
                                     char_font,
                                     render_char,
-                                    glyph_font_size,
+                                    eff_glyph_size,
                                     sample_x,
                                     sample_y,
                                     shadow_color.r,
@@ -8034,7 +8048,7 @@ fn draw_text_ttf(
                             pixmap,
                             char_font,
                             render_char,
-                            glyph_font_size,
+                            eff_glyph_size,
                             shadow_x,
                             shadow_y,
                             shadow_color.r,
@@ -8059,7 +8073,7 @@ fn draw_text_ttf(
                                 a: 255,
                             });
                     let stroke_scale_factor = 1.0 + (stroke_width / font_size);
-                    let stroke_font_size = font_size * stroke_scale_factor;
+                    let stroke_font_size = eff_glyph_size * stroke_scale_factor;
                     let scale_diff = font_size * (stroke_scale_factor - 1.0);
                     let center_offset_x = -scale_diff * 0.3;
                     let center_offset_y = -scale_diff * 0.5;
@@ -8085,7 +8099,7 @@ fn draw_text_ttf(
                     pixmap,
                     char_font,
                     render_char,
-                    glyph_font_size,
+                    eff_glyph_size,
                     glyph_x,
                     cursor_y + glyph_ascent,
                     color.r,

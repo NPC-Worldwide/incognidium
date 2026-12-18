@@ -2267,16 +2267,25 @@ fn build_layout_tree(
         NodeData::Comment(_) => (BoxType::None, None, None, None, None, false, false),
         _ => (BoxType::Block, None, None, None, None, false, false),
     };
-    // Collect link_href from ancestor <a> elements
-    let link_href = if let NodeData::Element(el) = &node.data {
-        if el.tag_name == "a" {
-            el.get_attr("href").map(|s| s.to_string())
-        } else {
-            None
+    // Collect link_href from ancestor <a> elements so that inline children of
+    // a link (e.g. spans inside a history-link) inherit the href and remain
+    // clickable.
+    fn find_ancestor_link_href(doc: &Document, mut node_id: NodeId) -> Option<String> {
+        loop {
+            let node = doc.node(node_id);
+            if let NodeData::Element(el) = &node.data {
+                if el.tag_name == "a" {
+                    return el.get_attr("href").map(|s| s.to_string());
+                }
+            }
+            if let Some(parent_id) = node.parent {
+                node_id = parent_id;
+            } else {
+                return None;
+            }
         }
-    } else {
-        None
-    };
+    }
+    let link_href = find_ancestor_link_href(doc, node_id);
 
     let mut children: Vec<LayoutBox> = Vec::new();
     // Textarea content is extracted as text, don't process children separately.
@@ -14339,14 +14348,21 @@ fn layout_text(layout_box: &mut LayoutBox, styles: &StyleMap, containing_width: 
         WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces
     );
 
-    // A whitespace-only run never has any visible width in a collapsing
-    // context, regardless of white-space or text-wrap settings. Treat it the
-    // same as a single space so it does not participate in flex sizing and
-    // cannot push real content out of its container.
+    // A whitespace-only run has no visible glyphs in a collapsing context, but
+    // it still represents a real inter-word gap between inline siblings. Give
+    // it the advance width of one space so the inline run positions later
+    // siblings after the gap. Keep the content height at zero so the box
+    // does not create extra line height.
     if is_collapsible_whitespace_only(&text) && !whitespace_preserved {
-        layout_box.content_width = 0.0;
+        let space_advance = effective_space_width(
+            measure_text_width(" ", style.font_size, style),
+            style.word_spacing,
+            style.letter_spacing,
+            style.font_size,
+        );
+        layout_box.content_width = space_advance;
         layout_box.content_height = 0.0;
-        layout_box.width = 0.0;
+        layout_box.width = space_advance;
         layout_box.height = 0.0;
         return;
     }
@@ -15718,6 +15734,20 @@ fn layout_text_pre_wrap(
     layout_box.height = layout_box.content_height;
 }
 
+/// Scale `size` so the fallback glyph is sized against the primary font's
+/// em-square. Browsers normalize fallback fonts to the primary em-square,
+/// otherwise symbols from fonts with different units-per-em (e.g. Noto
+/// Sans Symbols vs. DejaVu/Roboto) render too small or too large.
+fn fallback_font_size(primary: &fontdue::Font, fallback: &fontdue::Font, size: f32) -> f32 {
+    let primary_upe = primary.units_per_em();
+    let fallback_upe = fallback.units_per_em();
+    if primary_upe > 0.0 && fallback_upe > 0.0 && (primary_upe - fallback_upe).abs() > 0.5 {
+        size * (primary_upe / fallback_upe)
+    } else {
+        size
+    }
+}
+
 /// Measure the rendered width of a single line of text (no tabs or line breaks)
 /// at `font_size` using fontdue. Falls back to a rough approximation if no TTF
 /// is installed.
@@ -15769,7 +15799,7 @@ fn measure_text_line_width(
     );
     let italic = style.font_style == incognidium_style::FontStyle::Italic;
     let family = style.font_family;
-    if get_layout_font(style, bold, italic).is_some() {
+    if let Some(primary_font) = get_layout_font(style, bold, italic) {
         let mut w = 0.0_f32;
         let mut prev = None;
         let mut arabic_run = String::new();
@@ -15783,11 +15813,16 @@ fn measure_text_line_width(
                     .unwrap_or_else(|| {
                         get_layout_font(style, bold, italic).expect("checked above")
                     });
+                let effective_size = if std::ptr::eq(font, primary_font) {
+                    font_size
+                } else {
+                    fallback_font_size(primary_font, font, font_size)
+                };
                 for ch in shaped {
                     if let Some(p) = *prev_glyph {
-                        *acc += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                        *acc += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
                     }
-                    *acc += font.metrics(ch, font_size).advance_width + letter_spacing;
+                    *acc += font.metrics(ch, effective_size).advance_width + letter_spacing;
                     *prev_glyph = Some(ch);
                 }
             } else {
@@ -15796,10 +15831,15 @@ fn measure_text_line_width(
                         .unwrap_or_else(|| {
                             get_layout_font(style, bold, italic).expect("checked above")
                         });
+                    let effective_size = if std::ptr::eq(font, primary_font) {
+                        font_size
+                    } else {
+                        fallback_font_size(primary_font, font, font_size)
+                    };
                     if let Some(p) = *prev_glyph {
-                        *acc += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                        *acc += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
                     }
-                    *acc += font.metrics(ch, font_size).advance_width + letter_spacing;
+                    *acc += font.metrics(ch, effective_size).advance_width + letter_spacing;
                     *prev_glyph = Some(ch);
                 }
             }
@@ -15814,10 +15854,15 @@ fn measure_text_line_width(
             flush_arabic(&mut arabic_run, &mut prev, &mut w);
             let font = get_layout_font_for_char(style, ch, bold, italic, family)
                 .unwrap_or_else(|| get_layout_font(style, bold, italic).expect("checked above"));
+            let effective_size = if std::ptr::eq(font, primary_font) {
+                font_size
+            } else {
+                fallback_font_size(primary_font, font, font_size)
+            };
             if let Some(p) = prev {
-                w += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+                w += font.horizontal_kern(p, ch, effective_size).unwrap_or(0.0);
             }
-            w += font.metrics(ch, font_size).advance_width + letter_spacing;
+            w += font.metrics(ch, effective_size).advance_width + letter_spacing;
             prev = Some(ch);
         }
         flush_arabic(&mut arabic_run, &mut prev, &mut w);
@@ -15877,67 +15922,56 @@ pub fn measure_text_width(
 }
 
 static LAYOUT_FONTS: std::sync::OnceLock<Option<LayoutFonts>> = std::sync::OnceLock::new();
-static NAMED_LAYOUT_FONTS: std::sync::OnceLock<HashMap<String, LayoutFonts>> =
-    std::sync::OnceLock::new();
+static NAMED_LAYOUT_FONTS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, &'static LayoutFonts>>,
+> = std::sync::OnceLock::new();
 
-/// Load named system font families (e.g. Helvetica, Arial) so that
-/// `font-family` stacks requesting web-safe names use the closest installed
-/// face instead of being reduced to the generic sans-serif fallback.
-fn load_named_layout_fonts() -> HashMap<String, LayoutFonts> {
-    let mut map = HashMap::new();
-    for name in [
-        "Helvetica",
-        "Arial",
-        "Verdana",
-        "Geneva",
-        "Tahoma",
-        "Trebuchet MS",
-        "Times New Roman",
-        "Georgia",
-        "Courier New",
-        "Courier",
-        "Impact",
-        "Roboto",
-    ] {
-        let Some(paths) = incognidium_style::system_font_paths(name) else {
-            continue;
-        };
-        let regular_data = match std::fs::read(&paths.regular) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let regular =
-            match fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
-            {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-        let load_variant = |path: &str| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|d| fontdue::Font::from_bytes(d, fontdue::FontSettings::default()).ok())
-                .unwrap_or_else(|| {
-                    fontdue::Font::from_bytes(
-                        regular_data.clone(),
-                        fontdue::FontSettings::default(),
-                    )
-                    .expect("regular face already parsed")
-                })
-        };
-        let bold = load_variant(&paths.bold);
-        let italic = load_variant(&paths.italic);
-        let bold_italic = load_variant(&paths.bold_italic);
-        map.insert(
-            name.to_lowercase(),
-            LayoutFonts {
-                regular,
-                bold,
-                italic,
-                bold_italic,
-            },
-        );
+/// Load a single named system font family on first use. Named fonts are only
+/// needed when an element's `font-family` stack explicitly lists that name,
+/// so loading all of them eagerly on every text measurement is wasteful and
+/// caused the first layout to spend several seconds parsing unused faces.
+fn get_named_layout_font(name: &str) -> Option<&'static LayoutFonts> {
+    let normalized = name.to_lowercase();
+    let map = NAMED_LAYOUT_FONTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        if let Ok(m) = map.lock() {
+            if let Some(fonts) = m.get(&normalized) {
+                return Some(fonts);
+            }
+        }
     }
-    map
+    let Some(paths) = incognidium_style::system_font_paths(name) else {
+        return None;
+    };
+    let regular_data = match std::fs::read(&paths.regular) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let regular =
+        match fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default()) {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+    let load_variant = |path: &str| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| fontdue::Font::from_bytes(d, fontdue::FontSettings::default()).ok())
+            .unwrap_or_else(|| {
+                fontdue::Font::from_bytes(regular_data.clone(), fontdue::FontSettings::default())
+                    .expect("regular face already parsed")
+            })
+    };
+    let fonts = Box::new(LayoutFonts {
+        regular,
+        bold: load_variant(&paths.bold),
+        italic: load_variant(&paths.italic),
+        bold_italic: load_variant(&paths.bold_italic),
+    });
+    let leaked: &'static LayoutFonts = Box::leak(fonts);
+    if let Ok(mut m) = map.lock() {
+        m.insert(normalized, leaked);
+    }
+    Some(leaked)
 }
 
 struct FontFaceSet {
@@ -16371,13 +16405,16 @@ fn get_layout_font_for_char(
     italic: bool,
     family: incognidium_style::FontFamily,
 ) -> Option<&'static fontdue::Font> {
+    let trace = std::env::var("INCOGNIDIUM_TRACE").is_ok();
     // Walk the declared font-family stack and use the first named face that
     // actually contains this character. This matches browser fallback behavior
     // for stacks like `Roboto, sans-serif` where the first face may lack a
-    // symbol such as U+2261 but the generic system font covers it.
-    let named = NAMED_LAYOUT_FONTS.get_or_init(load_named_layout_fonts);
+    // symbol such as U+2261 but the generic system font covers it.  Each named
+    // family is loaded lazily the first time it appears in a stack, so a page
+    // that only uses generic families does not pay for every installed alias.
+    let t_named = std::time::Instant::now();
     for name in style.system_font_families.iter() {
-        if let Some(fonts) = named.get(&name.to_lowercase()) {
+        if let Some(fonts) = get_named_layout_font(name) {
             let font = match (bold, italic) {
                 (true, true) => &fonts.bold_italic,
                 (true, false) => &fonts.bold,
@@ -16385,15 +16422,48 @@ fn get_layout_font_for_char(
                 (false, false) => &fonts.regular,
             };
             if font.has_glyph(ch) {
+                if trace {
+                    eprintln!(
+                        "[trace-font] named layout font resolved: {:.3}s",
+                        t_named.elapsed().as_secs_f64()
+                    );
+                }
                 return Some(font);
             }
         }
     }
+    if trace {
+        eprintln!(
+            "[trace-font] named layout fonts: {:.3}s",
+            t_named.elapsed().as_secs_f64()
+        );
+    }
 
     // After the named stack, try the resolved generic family font.
+    let t_layout = std::time::Instant::now();
     let fonts = LAYOUT_FONTS.get_or_init(load_layout_fonts).as_ref()?;
+    if trace {
+        eprintln!(
+            "[trace-font] layout fonts: {:.3}s",
+            t_layout.elapsed().as_secs_f64()
+        );
+    }
+    let t_serif = std::time::Instant::now();
     let serif = serif_fonts();
+    if trace {
+        eprintln!(
+            "[trace-font] serif fonts: {:.3}s",
+            t_serif.elapsed().as_secs_f64()
+        );
+    }
+    let t_mono = std::time::Instant::now();
     let mono = mono_fonts();
+    if trace {
+        eprintln!(
+            "[trace-font] mono fonts: {:.3}s",
+            t_mono.elapsed().as_secs_f64()
+        );
+    }
     let sans_primary = match (bold, italic) {
         (true, true) => &fonts.bold_italic,
         (true, false) => &fonts.bold,
@@ -19164,6 +19234,99 @@ mod tests {
         let w = measure_text_width("\u{e801}", 14.0, &style);
         println!("PUA glyph U+E801 width at 14px: {}", w);
         assert!(w < 100.0, "PUA glyph should not be enormous: {}", w);
+    }
+    #[test]
+    fn test_inline_space_between_text_spans() {
+        // Spaces between consecutive inline spans must be preserved as real
+        // visual gaps. A regression in whitespace-collapsing logic made adjacent
+        // inline boxes abut each other, losing the inter-word boundary.
+        let mut doc = Document::new();
+        let html = doc.add_node(0, NodeData::Element(ElementData::new("html")));
+        let body = doc.add_node(html, NodeData::Element(ElementData::new("body")));
+        let p = doc.add_node(body, NodeData::Element(ElementData::new("p")));
+        let span1 = doc.add_node(p, NodeData::Element(ElementData::new("span")));
+        let _ = doc.add_node(
+            span1,
+            NodeData::Text(TextData {
+                content: "15".to_string(),
+            }),
+        );
+        let _ = doc.add_node(
+            p,
+            NodeData::Text(TextData {
+                content: " ".to_string(),
+            }),
+        );
+        let span2 = doc.add_node(p, NodeData::Element(ElementData::new("span")));
+        let _ = doc.add_node(
+            span2,
+            NodeData::Text(TextData {
+                content: "December".to_string(),
+            }),
+        );
+        let _ = doc.add_node(
+            p,
+            NodeData::Text(TextData {
+                content: " 1916 in English".to_string(),
+            }),
+        );
+
+        let stylesheet = incognidium_css::parse_css("body { margin: 0; font-size: 16px; }");
+        let styles = incognidium_style::resolve_styles(&doc, &stylesheet, 1024.0, 768.0);
+        let root = layout(&doc, &styles, 1024.0, 768.0);
+
+        fn find_box(root: &LayoutBox, node_id: incognidium_dom::NodeId) -> Option<&LayoutBox> {
+            if root.node_id == node_id {
+                return Some(root);
+            }
+            root.children.iter().find_map(|c| find_box(c, node_id))
+        }
+
+        let p_box = find_box(&root, p).expect("paragraph box found");
+        let direct: Vec<&LayoutBox> = p_box
+            .children
+            .iter()
+            .filter(|c| c.box_type != BoxType::None)
+            .collect();
+        assert_eq!(
+            direct.len(),
+            4,
+            "paragraph should have four direct children: span1 inline, whitespace text, span2 inline, trailing text"
+        );
+        let inline1 = direct[0];
+        let whitespace = direct[1];
+        let inline2 = direct[2];
+        let trailing = direct[3];
+
+        assert_eq!(inline1.box_type, BoxType::Inline);
+        assert_eq!(whitespace.box_type, BoxType::Text);
+        assert_eq!(inline2.box_type, BoxType::Inline);
+        assert_eq!(trailing.box_type, BoxType::Text);
+
+        // The whitespace text box must carry the inter-word gap as its width.
+        // If it collapses to zero, the gap is lost and the rendered text looks
+        // like "15December" instead of "15 December".
+        let space_width = whitespace.width;
+        assert!(
+            space_width > 1e-2,
+            "whitespace text box should carry a positive word-space width, got {}",
+            space_width
+        );
+
+        let epsilon = 1e-2;
+        assert!(
+            inline2.x >= inline1.x + inline1.width + space_width - epsilon,
+            "space between '15' and 'December' was lost: span1 ends at {} + space {} should be <= span2 starts at {}",
+            inline1.x + inline1.width,
+            space_width,
+            inline2.x
+        );
+        assert!(
+            trailing.x >= inline2.x + inline2.width - epsilon,
+            "space between 'December' and trailing text was lost: span2 ends at {} trailing starts at {}",
+            inline2.x + inline2.width,
+            trailing.x
+        );
     }
 
     #[test]
