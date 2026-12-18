@@ -14348,14 +14348,21 @@ fn layout_text(layout_box: &mut LayoutBox, styles: &StyleMap, containing_width: 
         WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces
     );
 
-    // A whitespace-only run never has any visible width in a collapsing
-    // context, regardless of white-space or text-wrap settings. Treat it the
-    // same as a single space so it does not participate in flex sizing and
-    // cannot push real content out of its container.
+    // A whitespace-only run has no visible glyphs in a collapsing context, but
+    // it still represents a real inter-word gap between inline siblings. Give
+    // it the advance width of one space so the inline run positions later
+    // siblings after the gap. Keep the content height at zero so the box
+    // does not create extra line height.
     if is_collapsible_whitespace_only(&text) && !whitespace_preserved {
-        layout_box.content_width = 0.0;
+        let space_advance = effective_space_width(
+            measure_text_width(" ", style.font_size, style),
+            style.word_spacing,
+            style.letter_spacing,
+            style.font_size,
+        );
+        layout_box.content_width = space_advance;
         layout_box.content_height = 0.0;
-        layout_box.width = 0.0;
+        layout_box.width = space_advance;
         layout_box.height = 0.0;
         return;
     }
@@ -19227,6 +19234,99 @@ mod tests {
         let w = measure_text_width("\u{e801}", 14.0, &style);
         println!("PUA glyph U+E801 width at 14px: {}", w);
         assert!(w < 100.0, "PUA glyph should not be enormous: {}", w);
+    }
+    #[test]
+    fn test_inline_space_between_text_spans() {
+        // Spaces between consecutive inline spans must be preserved as real
+        // visual gaps. A regression in whitespace-collapsing logic made adjacent
+        // inline boxes abut each other, losing the inter-word boundary.
+        let mut doc = Document::new();
+        let html = doc.add_node(0, NodeData::Element(ElementData::new("html")));
+        let body = doc.add_node(html, NodeData::Element(ElementData::new("body")));
+        let p = doc.add_node(body, NodeData::Element(ElementData::new("p")));
+        let span1 = doc.add_node(p, NodeData::Element(ElementData::new("span")));
+        let _ = doc.add_node(
+            span1,
+            NodeData::Text(TextData {
+                content: "15".to_string(),
+            }),
+        );
+        let _ = doc.add_node(
+            p,
+            NodeData::Text(TextData {
+                content: " ".to_string(),
+            }),
+        );
+        let span2 = doc.add_node(p, NodeData::Element(ElementData::new("span")));
+        let _ = doc.add_node(
+            span2,
+            NodeData::Text(TextData {
+                content: "December".to_string(),
+            }),
+        );
+        let _ = doc.add_node(
+            p,
+            NodeData::Text(TextData {
+                content: " 1916 in English".to_string(),
+            }),
+        );
+
+        let stylesheet = incognidium_css::parse_css("body { margin: 0; font-size: 16px; }");
+        let styles = incognidium_style::resolve_styles(&doc, &stylesheet, 1024.0, 768.0);
+        let root = layout(&doc, &styles, 1024.0, 768.0);
+
+        fn find_box(root: &LayoutBox, node_id: incognidium_dom::NodeId) -> Option<&LayoutBox> {
+            if root.node_id == node_id {
+                return Some(root);
+            }
+            root.children.iter().find_map(|c| find_box(c, node_id))
+        }
+
+        let p_box = find_box(&root, p).expect("paragraph box found");
+        let direct: Vec<&LayoutBox> = p_box
+            .children
+            .iter()
+            .filter(|c| c.box_type != BoxType::None)
+            .collect();
+        assert_eq!(
+            direct.len(),
+            4,
+            "paragraph should have four direct children: span1 inline, whitespace text, span2 inline, trailing text"
+        );
+        let inline1 = direct[0];
+        let whitespace = direct[1];
+        let inline2 = direct[2];
+        let trailing = direct[3];
+
+        assert_eq!(inline1.box_type, BoxType::Inline);
+        assert_eq!(whitespace.box_type, BoxType::Text);
+        assert_eq!(inline2.box_type, BoxType::Inline);
+        assert_eq!(trailing.box_type, BoxType::Text);
+
+        // The whitespace text box must carry the inter-word gap as its width.
+        // If it collapses to zero, the gap is lost and the rendered text looks
+        // like "15December" instead of "15 December".
+        let space_width = whitespace.width;
+        assert!(
+            space_width > 1e-2,
+            "whitespace text box should carry a positive word-space width, got {}",
+            space_width
+        );
+
+        let epsilon = 1e-2;
+        assert!(
+            inline2.x >= inline1.x + inline1.width + space_width - epsilon,
+            "space between '15' and 'December' was lost: span1 ends at {} + space {} should be <= span2 starts at {}",
+            inline1.x + inline1.width,
+            space_width,
+            inline2.x
+        );
+        assert!(
+            trailing.x >= inline2.x + inline2.width - epsilon,
+            "space between 'December' and trailing text was lost: span2 ends at {} trailing starts at {}",
+            inline2.x + inline2.width,
+            trailing.x
+        );
     }
 
     #[test]
