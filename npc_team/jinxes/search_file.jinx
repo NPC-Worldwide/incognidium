@@ -1,0 +1,66 @@
+#!/usr/bin/env npc
+permissions:
+  default: allow
+jinx_name: search_file
+description: |
+  Search a text file for lines matching a regex or literal string and return
+  the matching lines plus surrounding context. Useful for locating functions,
+  handlers, or constants in large source files.
+inputs:
+- file_path
+- pattern
+- context_lines: 3
+- regex: false
+steps:
+- name: search_file
+  engine: python
+  code: |
+      import os
+      import re
+
+      file_path = os.path.expanduser({{ file_path | tojson }})
+      pattern = {{ pattern | tojson }}
+      context_lines = int({{ context_lines | default(3) }})
+      use_regex_str = {{ regex | default("false") | tojson }}
+      use_regex = use_regex_str.strip('"\'') in ('true', 'True', '1', 'yes', 'on')
+
+      if not os.path.exists(file_path):
+          output = f"Error: File not found at {file_path}"
+      elif os.path.isdir(file_path):
+          output = f"Error: {file_path} is a directory"
+      else:
+          try:
+              with open(file_path, 'r', encoding='utf-8') as f:
+                  lines = f.readlines()
+              total = len(lines)
+
+              if use_regex:
+                  compiled = re.compile(pattern)
+                  matches = [i for i, line in enumerate(lines) if compiled.search(line)]
+              else:
+                  matches = [i for i, line in enumerate(lines) if pattern in line]
+
+              if not matches:
+                  output = f"No matches for '{pattern}' in {file_path} ({total} lines)"
+              else:
+                  out = [f"File: {file_path} — matches for '{pattern}' ({len(matches)} hits, {total} lines)\n"]
+                  for idx in matches:
+                      start = max(0, idx - context_lines)
+                      end = min(total, idx + context_lines + 1)
+                      out.append(f"--- lines {start + 1}-{end} ---")
+                      for i in range(start, end):
+                          marker = " >> " if i == idx else "    "
+                          out.append(f"{marker}{i + 1:5}: {lines[i].rstrip()}")
+                      out.append("")
+                  output = "\n".join(out)
+          except UnicodeDecodeError as e:
+              output = f"Error: file does not appear to be text: {file_path} ({e})"
+          except re.error as e:
+              output = f"Error: invalid regex pattern '{pattern}': {e}"
+          except Exception as e:
+              output = f"Error reading file {file_path}: {str(e)}"
+
+      try:
+          context['output'] = output
+      except NameError:
+          pass
