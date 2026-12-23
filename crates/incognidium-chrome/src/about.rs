@@ -1347,16 +1347,23 @@ h1 {{ font-size: 28px; font-weight: 500; margin-bottom: 8px; color: var(--fg); }
 table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
 th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }}
 th {{ font-weight: 600; background: var(--border); color: var(--fg); }}
-tr:nth-child(even) {{ background: rgba(var(--fg-rgb), 0.04); }}
-tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
+tr.even {{ background: rgba(var(--fg-rgb), 0.04); }}
 .shortcut {{ font-family: monospace; font-size: 14px; color: var(--accent); white-space: nowrap; }}
 .group-header td {{ font-weight: 600; color: var(--fg); background: rgba(var(--accent-rgb), 0.08); border-top: 1px solid var(--border); }}
+.search-wrap {{ display: flex; gap: 8px; align-items: center; margin: 12px 0 16px; }}
+.search-wrap .shortcut-search {{ flex: 1; margin: 0; }}
+.shortcut-search {{ width: 100%; box-sizing: border-box; padding: 8px 12px; font-size: 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }}
+.shortcut-search::placeholder {{ color: var(--muted); }}
+.search-clear {{ flex: none; padding: 4px 10px; font-size: 16px; line-height: 1; border: 1px solid var(--border); border-radius: 4px; background: var(--container); color: var(--fg); cursor: pointer; }}
+.search-clear:hover {{ background: var(--border); }}
+.shortcut-no-results {{ display: none; color: var(--muted); font-style: italic; margin: 8px 0 16px; }}
 </style>
 </head>
 <body>
 <div class="container">
 <h1>Keyboard Shortcuts</h1>
 <p class="intro">Common keyboard shortcuts for navigating and using the browser.</p>
+<div class="search-wrap"><input class="shortcut-search" type="search" placeholder="Filter shortcuts" aria-label="Filter shortcuts" autocomplete="off" /><button type="button" class="search-clear" aria-label="Clear filter">&times;</button></div>
 <table>
 <thead>
 <tr><th>Action</th><th>Shortcut</th></tr>
@@ -1407,7 +1414,49 @@ tr:nth-child(odd) {{ background: rgba(var(--bg-rgb), 0.04); }}
 <tr><td>Add Bookmark</td><td class="shortcut">Ctrl+D</td></tr>
 </tbody>
 </table>
+<p class="shortcut-no-results" id="shortcut-no-results">No shortcuts match your filter.</p>
 </div>
+<script>
+(function(){{
+  var input = document.querySelector('.shortcut-search');
+  if (!input) return;
+  var rows = Array.prototype.slice.call(document.querySelectorAll('tbody tr'));
+  var noResults = document.getElementById('shortcut-no-results');
+  function updateZebra(){{
+    var visibleRows = Array.prototype.slice.call(document.querySelectorAll('tbody tr:not(.group-header)')).filter(function(r){{ return r.style.display !== 'none'; }});
+    visibleRows.forEach(function(row, idx){{
+      if (idx % 2 === 1) {{ row.classList.add('even'); }} else {{ row.classList.remove('even'); }}
+    }});
+  }}
+  function update(){{
+    var query = input.value.toLowerCase();
+    var anyVisible = false;
+    var groupHasVisible = false;
+    for (var i = rows.length - 1; i >= 0; i--) {{
+      var row = rows[i];
+      if (row.classList.contains('group-header')) {{
+        row.style.display = groupHasVisible ? '' : 'none';
+        groupHasVisible = false;
+      }} else {{
+        var text = row.textContent.toLowerCase();
+        var visible = query === '' || text.indexOf(query) !== -1;
+        row.style.display = visible ? '' : 'none';
+        if (visible) {{ anyVisible = true; groupHasVisible = true; }}
+      }}
+    }}
+    updateZebra();
+    if (noResults) noResults.style.display = (query && !anyVisible) ? 'block' : 'none';
+  }}
+  input.addEventListener('input', update);
+  var clearBtn = document.querySelector('.search-clear');
+  if (clearBtn) clearBtn.addEventListener('click', function(){{
+    input.value = '';
+    update();
+    input.focus();
+  }});
+  update();
+}})();
+</script>
 
 </body>
 </html>"#,

@@ -553,7 +553,8 @@ impl App {
         settings: Settings,
         pending_initial_load: Arc<Mutex<Option<Result<(String, String), String>>>>,
     ) -> Self {
-        let theme = Theme::from_name(settings.theme, true)
+        let system_theme_light = true;
+        let theme = Theme::from_name(settings.theme, system_theme_light)
             .with_accent_color(settings.accent_color.as_deref());
         let default_zoom = settings.default_zoom;
         let mut app = App {
@@ -573,7 +574,7 @@ impl App {
             last_cursor: None,
             js_vm: murkiu_vm::Vm::new(),
             theme,
-            system_theme_light: true,
+            system_theme_light,
             settings,
             image_cache: std::collections::HashMap::new(),
             flat_boxes: Vec::new(),
@@ -11209,7 +11210,7 @@ fn draw_address_bar(
     } else {
         match security_scheme {
             SecurityScheme::Secure => theme.address_bar_secure_border,
-            SecurityScheme::Insecure => (0xdd, 0x66, 0x22),
+            SecurityScheme::Insecure => theme.address_bar_insecure_border,
             SecurityScheme::Local => border,
         }
     };
@@ -11284,7 +11285,8 @@ fn draw_address_bar(
             );
         }
         SecurityScheme::Insecure => {
-            draw_lock_icon(pixmap, icon_cx, icon_cy, 6.0 * scale, 0xdd, 0x66, 0x22);
+            let (r, g, b) = theme.address_bar_insecure_icon;
+            draw_lock_icon(pixmap, icon_cx, icon_cy, 6.0 * scale, r, g, b);
         }
         SecurityScheme::Local => {
             // No security icon for local/about/file/chrome pages.

@@ -37,6 +37,8 @@ pub struct Theme {
     pub address_bar_border: (u8, u8, u8),
     pub address_bar_focus_border: (u8, u8, u8),
     pub address_bar_secure_border: (u8, u8, u8),
+    pub address_bar_insecure_border: (u8, u8, u8),
+    pub address_bar_insecure_icon: (u8, u8, u8),
     pub address_bar_shadow: (u8, u8, u8, u8),
     pub menu_active_bg: (u8, u8, u8),
     pub menu_active_fg: (u8, u8, u8),
@@ -78,6 +80,8 @@ impl Theme {
             address_bar_border: (0xcc, 0xcc, 0xcc),
             address_bar_focus_border: (0x1a, 0x73, 0xe8),
             address_bar_secure_border: (0x99, 0xcc, 0x99),
+            address_bar_insecure_border: (0xdd, 0x66, 0x22),
+            address_bar_insecure_icon: (0xdd, 0x66, 0x22),
             address_bar_shadow: (0x00, 0x00, 0x00, 0x16),
             menu_active_bg: (0x22, 0x77, 0xee),
             menu_active_fg: (0xff, 0xff, 0xff),
@@ -119,6 +123,8 @@ impl Theme {
             address_bar_border: (0x55, 0x55, 0x55),
             address_bar_focus_border: (0x8a, 0xb4, 0xf8),
             address_bar_secure_border: (0x55, 0x88, 0x55),
+            address_bar_insecure_border: (0xee, 0x88, 0x55),
+            address_bar_insecure_icon: (0xee, 0x88, 0x55),
             address_bar_shadow: (0x00, 0x00, 0x00, 0x55),
             menu_active_bg: (0x44, 0x77, 0xcc),
             menu_active_fg: (0xff, 0xff, 0xff),
@@ -171,7 +177,7 @@ impl Theme {
     }
 
     pub fn prefers_color_scheme_media(&self) -> &'static str {
-        if self.page_bg == "#1a1a1a" {
+        if self.name == ThemeName::Dark {
             "dark"
         } else {
             "light"
@@ -224,6 +230,12 @@ impl Theme {
                 self.address_bar_secure_border = (sr, sg, sb);
             }
         }
+        self
+    }
+
+    pub fn with_insecure_colors(mut self, border: (u8, u8, u8), icon: (u8, u8, u8)) -> Self {
+        self.address_bar_insecure_border = border;
+        self.address_bar_insecure_icon = icon;
         self
     }
 }
